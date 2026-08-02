@@ -19,10 +19,12 @@ from drew_local_voice.models import (
     validate_model_identifier,
 )
 from drew_local_voice.settings import (
+    EffectRecipe,
     SettingKind,
     SettingSpec,
     SettingsRegistry,
     built_in_settings,
+    built_in_effect_recipes,
 )
 from drew_local_voice.settings_ui import (
     SECTION_ORDER,
@@ -33,6 +35,21 @@ from drew_local_voice.theme import build_palette
 
 
 class ModularPlatformTests(unittest.TestCase):
+    def test_effect_recipes_stage_coordinated_settings_for_named_goals(self):
+        settings = SettingsRegistry(built_in_settings())
+        recipes = {recipe.key: recipe for recipe in built_in_effect_recipes()}
+
+        self.assertIn("protect_every_final_word", recipes)
+        self.assertIn("fast_bubble_preview", recipes)
+        self.assertIn("terminal_safe_dictation", recipes)
+        self.assertIn("bubble_near_cursor", recipes)
+        for recipe in recipes.values():
+            self.assertIsInstance(recipe, EffectRecipe)
+            self.assertTrue(recipe.outcome)
+            self.assertGreaterEqual(len(recipe.changes), 2)
+            for key, value in recipe.changes:
+                self.assertEqual(settings.validate(key, value), value)
+
     def test_interface_settings_are_immediately_reachable(self):
         self.assertEqual(SECTION_ORDER[:2], ("General", "Interface"))
 

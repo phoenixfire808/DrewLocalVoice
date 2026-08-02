@@ -185,8 +185,14 @@ class DictationLanguageTests(unittest.TestCase):
             resized_overlay_size(300, 64, 400, 500, 520, 580),
             (420, 144),
         )
-        self.assertEqual(clamp_overlay_size(120, 30), (260, 56))
+        self.assertEqual(clamp_overlay_size(120, 30), (260, 82))
         self.assertEqual(clamp_overlay_size(1200, 600), (720, 240))
+
+    def test_floating_control_has_professional_glitch_factor_identity(self):
+        self.assertEqual(DictationOverlay.BRAND_NAME, "GLITCH FACTOR")
+        self.assertIn("LOCAL VOICE", DictationOverlay.BRAND_SUBTITLE)
+        self.assertIn("PRIVATE", DictationOverlay.BRAND_SUBTITLE)
+        self.assertGreaterEqual(DictationOverlay.HEIGHT, 82)
 
     def test_streaming_bubble_is_separate_and_more_translucent_than_main_control(self):
         self.assertIsNot(StreamingBubble, DictationOverlay)

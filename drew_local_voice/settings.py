@@ -31,6 +31,94 @@ class SettingSpec:
     sensitive: bool = False
 
 
+@dataclass(frozen=True)
+class EffectRecipe:
+    key: str
+    title: str
+    outcome: str
+    changes: tuple[tuple[str, Any], ...]
+
+
+def built_in_effect_recipes() -> tuple[EffectRecipe, ...]:
+    """Coordinated starting points for user-visible dictation outcomes."""
+    return (
+        EffectRecipe(
+            "protect_every_final_word",
+            "Protect Every Final Word",
+            "Preview speech in the bubble, then commit one complete final transcript with conservative tail protection.",
+            (
+                ("performance.preset", "reliable_stream"),
+                ("typing.live_insert", False),
+                ("endpoint.capture_tail_grace_seconds", 0.40),
+                ("finalization.decoding_mode", "fast_full_buffer"),
+                ("finalization.allow_quiet_tail_reuse", False),
+            ),
+        ),
+        EffectRecipe(
+            "fast_bubble_preview",
+            "Fast Bubble Preview",
+            "Make provisional words appear faster while retaining a complete final recognition pass on stop.",
+            (
+                ("streaming.enabled", True),
+                ("streaming.interval_seconds", 0.28),
+                ("streaming.minimum_audio_seconds", 0.55),
+                ("streaming.minimum_new_audio_seconds", 0.24),
+                ("ui.streaming_bubble", True),
+                ("typing.live_insert", False),
+            ),
+        ),
+        EffectRecipe(
+            "rapid_speech_accuracy",
+            "Rapid-Speech Accuracy",
+            "Favor Distil Large and a full two-pass decode when speaking quickly or using long sentences.",
+            (
+                ("recognition.model", "distil-large-v3.5"),
+                ("recognition.two_pass", True),
+                ("streaming.maximum_partial_audio_seconds", 45.0),
+                ("finalization.decoding_mode", "accurate_full_buffer"),
+                ("finalization.allow_quiet_tail_reuse", False),
+            ),
+        ),
+        EffectRecipe(
+            "terminal_safe_dictation",
+            "Terminal-Safe Dictation",
+            "Use literal spoken symbols without inferred prose endings or automatic command execution.",
+            (
+                ("general.active_profile", "terminal"),
+                ("typing.automatic_punctuation", False),
+                ("typing.suppress_inferred_trailing_period", True),
+                ("typing.spoken_punctuation", True),
+                ("typing.trailing_space", False),
+                ("commands.confirm_execution", True),
+            ),
+        ),
+        EffectRecipe(
+            "bubble_near_cursor",
+            "Bubble Near Cursor",
+            "Anchor the transcript bubble once near the text caret, fall back to the mouse, and preserve a draggable offset.",
+            (
+                ("ui.streaming_bubble", True),
+                ("ui.preview_near_caret", True),
+                ("ui.bubble_width", 420.0),
+                ("ui.bubble_offset_x", 18.0),
+                ("ui.bubble_offset_y", -88.0),
+            ),
+        ),
+        EffectRecipe(
+            "low_glare_streaming",
+            "Low-Glare Streaming",
+            "Use the Glitch Factor control with soft dark surfaces and restrained violet highlights.",
+            (
+                ("ui.theme", "dark"),
+                ("ui.accent_color", "violet"),
+                ("ui.overlay", True),
+                ("ui.streaming_bubble", True),
+                ("ui.bubble_opacity", 0.78),
+            ),
+        ),
+    )
+
+
 class SettingsRegistry:
     def __init__(self, specs: Iterable[SettingSpec] = ()) -> None:
         self._specs: dict[str, SettingSpec] = {}
