@@ -140,9 +140,13 @@ class StreamingDictation:
         min_new_audio_seconds: float = 0.45,
         max_quiet_tail_seconds: float = 0.05,
         quiet_rms_threshold: float = 0.003,
+        allow_quiet_tail_reuse: bool = False,
         max_partial_audio_seconds: float = 30.0,
         timestamp_stability_lag_seconds: float = 1.0,
         timestamp_holdback_words: int = 4,
+        timestamp_tolerance_seconds: float = 0.45,
+        final_decoding_mode: str = "fast_full_buffer",
+        final_worker_wait_seconds: float = 3.0,
         sample_rate: int = SAMPLE_RATE,
     ):
         self.backend = backend
@@ -154,6 +158,9 @@ class StreamingDictation:
         self.min_new_samples = int(min_new_audio_seconds * sample_rate)
         self.max_quiet_tail_seconds = max_quiet_tail_seconds
         self.quiet_rms_threshold = quiet_rms_threshold
+        self.allow_quiet_tail_reuse = bool(allow_quiet_tail_reuse)
+        self.final_decoding_mode = str(final_decoding_mode)
+        self.final_worker_wait_seconds = max(0.1, float(final_worker_wait_seconds))
         self.sample_rate = sample_rate
         self.max_partial_samples = max(
             self.min_audio_samples,
@@ -168,6 +175,7 @@ class StreamingDictation:
         self._timestamp_committer = TimestampCommitter(
             stability_lag_seconds=timestamp_stability_lag_seconds,
             holdback_words=timestamp_holdback_words,
+            timestamp_tolerance_seconds=timestamp_tolerance_seconds,
         )
 
     @property
@@ -184,11 +192,12 @@ class StreamingDictation:
         audio: np.ndarray,
         reused_partial: bool = False,
         *,
+        fast: bool = True,
         processed_samples: Optional[int] = None,
         windowed: bool = False,
         window_start_samples: int = 0,
     ) -> StreamResult:
-        text, metrics = self.backend.transcribe_samples(audio, self.profile, fast=True)
+        text, metrics = self.backend.transcribe_samples(audio, self.profile, fast=fast)
         offset_seconds = max(0, int(window_start_samples)) / self.sample_rate
         words = tuple(
             TimedWord(
@@ -286,12 +295,12 @@ class StreamingDictation:
 
     def finalize(self, samples: np.ndarray) -> StreamResult:
         stop_started = time.monotonic()
-        self.cancel()
+        self.cancel(timeout=self.final_worker_wait_seconds)
         audio = np.ascontiguousarray(
             np.asarray(samples, dtype=np.float32).reshape(-1)
         )
         latest = self.latest
-        if latest and not latest.windowed and latest.text and tail_is_quiet(
+        if self.allow_quiet_tail_reuse and latest and not latest.windowed and latest.text and tail_is_quiet(
             audio,
             latest.processed_samples,
             max_tail_seconds=self.max_quiet_tail_seconds,
@@ -307,7 +316,10 @@ class StreamingDictation:
                 stop_to_text_seconds=time.monotonic() - stop_started,
             )
         with self._inference_lock:
-            result = self._transcribe(audio)
+            result = self._transcribe(
+                audio,
+                fast=self.final_decoding_mode != "accurate_full_buffer",
+            )
         return StreamResult(
             text=result.text,
             processed_samples=result.processed_samples,

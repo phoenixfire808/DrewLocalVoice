@@ -467,7 +467,12 @@ class StreamingDictationTests(unittest.TestCase):
 
     def test_negligible_quiet_tail_can_reuse_latest_partial(self):
         backend = FakeBackend()
-        stream = StreamingDictation(backend, PROFILE, min_audio_seconds=0.1)
+        stream = StreamingDictation(
+            backend,
+            PROFILE,
+            min_audio_seconds=0.1,
+            allow_quiet_tail_reuse=True,
+        )
         speech = np.full(16_000, 0.02, dtype=np.float32)
         partial = stream.process_snapshot(speech)
         final_audio = np.concatenate([speech, np.zeros(640, dtype=np.float32)])
@@ -477,6 +482,39 @@ class StreamingDictationTests(unittest.TestCase):
         self.assertTrue(result.reused_partial)
         self.assertEqual(result.text, partial.text)
         self.assertEqual(len(backend.calls), 1)
+
+    def test_reliable_default_forces_complete_final_pass_for_quiet_tail(self):
+        backend = FakeBackend()
+        stream = StreamingDictation(backend, PROFILE, min_audio_seconds=0.1)
+        speech = np.full(16_000, 0.02, dtype=np.float32)
+        stream.process_snapshot(speech)
+        final_audio = np.concatenate([speech, np.zeros(640, dtype=np.float32)])
+
+        result = stream.finalize(final_audio)
+
+        self.assertFalse(result.reused_partial)
+        self.assertEqual(result.text, "partial 16640")
+        self.assertEqual(len(backend.calls), 2)
+
+    def test_accurate_final_mode_requests_non_fast_full_buffer_decode(self):
+        fast_values = []
+
+        class DecodingBackend:
+            def transcribe_samples(self, samples, profile, fast=True):
+                fast_values.append(fast)
+                return "complete tail", {"transcribe_seconds": 0.01}
+
+        stream = StreamingDictation(
+            DecodingBackend(),
+            PROFILE,
+            min_audio_seconds=0.1,
+            final_decoding_mode="accurate_full_buffer",
+        )
+
+        result = stream.finalize(np.ones(16_000, dtype=np.float32))
+
+        self.assertEqual(result.text, "complete tail")
+        self.assertEqual(fast_values, [False])
 
     def test_spoken_tail_forces_final_inference(self):
         backend = FakeBackend()

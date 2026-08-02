@@ -319,6 +319,29 @@ def strip_automatic_punctuation(text: str) -> str:
     return re.sub(r"\s+", " ", stripped).strip()
 
 
+def suppress_inferred_trailing_period(
+    prepared_text: str,
+    recognized_text: str,
+    *,
+    enabled: bool = True,
+) -> str:
+    """Remove Whisper's sentence-final period unless the speaker named it.
+
+    Internal dots are preserved, so shell paths, filenames, versions, and URLs
+    remain usable. Question marks, exclamation marks, and ellipses are not
+    changed.
+    """
+    prepared = str(prepared_text or "").rstrip()
+    if not enabled or not prepared or not prepared.endswith("."):
+        return prepared
+    if prepared.endswith("..."):
+        return prepared
+    raw = re.sub(r"\s+", " ", str(recognized_text or "").strip())
+    if re.search(r"\b(?:period|full stop)\s*[.!?]*$", raw, flags=re.IGNORECASE):
+        return prepared
+    return prepared[:-1].rstrip()
+
+
 def mask_profanity(text: str, terms: Iterable[str]) -> str:
     rendered = text
     for term in sorted({item.strip() for item in terms if item.strip()}, key=len, reverse=True):
@@ -457,6 +480,45 @@ class LiveCommitter:
     def _prepare(self, text: str) -> list[str]:
         return _tokens(render_spoken_punctuation(text))
 
+    @staticmethod
+    def _semantic_word(token: str) -> Optional[str]:
+        if re.fullmatch(r"[\w]+(?:['’][\w]+)?", token, flags=re.UNICODE):
+            return token.casefold()
+        return None
+
+    def _format_compatible_final(self, current: list[str]) -> Optional[CommitDecision]:
+        """Append only the new tail when earlier words differ in formatting only."""
+        allowed_formatting = {",", ".", ";", ":", "!", "?", "…"}
+        if any(
+            self._semantic_word(token) is None and token not in allowed_formatting
+            for token in self._committed_tokens
+        ):
+            return None
+        committed_words = [
+            word
+            for token in self._committed_tokens
+            if (word := self._semantic_word(token)) is not None
+        ]
+        if not committed_words:
+            return None
+
+        current_words: list[str] = []
+        boundary = 0
+        for index, token in enumerate(current):
+            word = self._semantic_word(token)
+            if word is not None:
+                current_words.append(word)
+                if len(current_words) == len(committed_words):
+                    boundary = index + 1
+                    break
+            elif token not in allowed_formatting:
+                return None
+        if current_words != committed_words:
+            return None
+
+        suffix = current[boundary:]
+        return self._decision_for(self._committed_tokens + suffix)
+
     def _decision_for(self, new_committed: list[str]) -> CommitDecision:
         before = _format_tokens(self._committed_tokens)
         after = _format_tokens(new_committed)
@@ -495,6 +557,9 @@ class LiveCommitter:
         current = self._prepare(final_text)
         committed_count = len(self._committed_tokens)
         if current[:committed_count] != self._committed_tokens:
+            compatible = self._format_compatible_final(current)
+            if compatible is not None:
+                return compatible
             return CommitDecision("", self.committed_text, conflict=True)
         self._previous_tokens = current
         return self._decision_for(current)

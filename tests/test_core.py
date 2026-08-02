@@ -44,6 +44,19 @@ from local_voice import (
 
 
 class CoreTests(unittest.TestCase):
+    def test_app_preparation_suppresses_inferred_period_but_preserves_internal_dot(self):
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.config = AppConfig(
+            automatic_punctuation=True,
+            suppress_inferred_trailing_period=True,
+        )
+        app.active_dictation_profile = None
+
+        self.assertEqual(
+            app._prepare_dictated_text("python script.py."),
+            "python script.py",
+        )
+
     def test_exact_slash_final_insertion_has_no_automatic_space(self):
         class Variable:
             def set(self, _value):
@@ -173,6 +186,10 @@ class CoreTests(unittest.TestCase):
         config = AppConfig()
         self.assertIsNone(config.overlay_x)
         self.assertIsNone(config.overlay_y)
+        self.assertEqual((config.overlay_width, config.overlay_height), (300, 64))
+        self.assertTrue(config.streaming_bubble)
+        self.assertEqual(config.bubble_width, 420)
+        self.assertAlmostEqual(config.bubble_opacity, 0.82)
 
     def test_sendinput_structure_matches_native_windows_abi(self):
         expected_size = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
@@ -421,7 +438,8 @@ class CoreTests(unittest.TestCase):
         app.auto_stop_var = Value(True)
         app.silence_wait_var = Value("Normal (2.0 s)")
         app.command_wait_var = Value("Fast")
-        app.config = SimpleNamespace(save=lambda: saved.append(True))
+        app.config = AppConfig()
+        app.config.save = lambda: saved.append(True)
 
         app._save_settings()
 
@@ -677,6 +695,16 @@ class CoreTests(unittest.TestCase):
         )
         self.assertEqual(fallback.device, "cpu")
         self.assertEqual(fallback.model_name, "tiny.en")
+
+    def test_runtime_profile_accepts_a_valid_custom_model_identifier(self):
+        profile = choose_runtime_profile(
+            free_vram_mb=6000,
+            cuda_available=True,
+            model_name="Systran/faster-whisper-large-v3",
+        )
+
+        self.assertEqual(profile.device, "cuda")
+        self.assertEqual(profile.model_name, "Systran/faster-whisper-large-v3")
 
     def test_backend_passes_personal_vocabulary_and_english_to_distil(self):
         calls = []

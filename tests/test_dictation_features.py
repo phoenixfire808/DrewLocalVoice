@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from dictation_features import (
     CommandDebouncer,
@@ -11,13 +13,18 @@ from dictation_features import (
     render_spoken_punctuation,
     spoken_replacement_is_exact,
     strip_automatic_punctuation,
+    suppress_inferred_trailing_period,
     transcript_needs_trailing_separator,
 )
 from dictation_overlay import (
     DictationOverlay,
+    StreamingBubble,
+    caret_overlay_position,
+    clamp_overlay_size,
     clamp_overlay_position,
     compact_overlay_text,
     dragged_overlay_position,
+    resized_overlay_size,
     overlay_position,
     overlay_position_in_work_area,
     show_window_no_activate,
@@ -25,6 +32,25 @@ from dictation_overlay import (
 
 
 class DictationLanguageTests(unittest.TestCase):
+    def test_inferred_final_period_is_suppressed_without_damaging_command_dots(self):
+        self.assertEqual(
+            suppress_inferred_trailing_period("git status.", "git status."),
+            "git status",
+        )
+        self.assertEqual(
+            suppress_inferred_trailing_period(
+                "python script.py.",
+                "python script.py.",
+            ),
+            "python script.py",
+        )
+
+    def test_explicit_spoken_period_is_preserved(self):
+        self.assertEqual(
+            suppress_inferred_trailing_period("That is complete.", "that is complete period"),
+            "That is complete.",
+        )
+
     def test_terminal_spoken_symbols_render_as_literal_characters(self):
         self.assertEqual(render_spoken_punctuation("slash"), "/")
         self.assertEqual(render_spoken_punctuation("back slash"), "\\")
@@ -151,6 +177,60 @@ class DictationLanguageTests(unittest.TestCase):
             (120, 235),
         )
 
+    def test_main_overlay_resize_uses_pointer_delta_and_safe_bounds(self):
+        self.assertEqual(
+            resized_overlay_size(300, 64, 400, 500, 520, 580),
+            (420, 144),
+        )
+        self.assertEqual(clamp_overlay_size(120, 30), (260, 56))
+        self.assertEqual(clamp_overlay_size(1200, 600), (720, 240))
+
+    def test_streaming_bubble_is_separate_and_more_translucent_than_main_control(self):
+        self.assertIsNot(StreamingBubble, DictationOverlay)
+        self.assertGreaterEqual(StreamingBubble.WIDTH, 340)
+        self.assertLessEqual(StreamingBubble.HEIGHT, 72)
+        self.assertLess(StreamingBubble.OPACITY, DictationOverlay.OPACITY)
+
+    def test_main_control_ignores_caret_coordinates_during_recording(self):
+        overlay = DictationOverlay.__new__(DictationOverlay)
+        overlay.state_var = SimpleNamespace(set=lambda _value: None)
+        overlay.text_var = SimpleNamespace(set=lambda _value: None)
+        overlay.status_dot = SimpleNamespace(configure=lambda **_kwargs: None)
+        overlay.action_control = SimpleNamespace(configure=lambda **_kwargs: None)
+        overlay.set_meter = lambda _value: None
+        overlay._show_at_saved_or_default = Mock()
+
+        overlay.show(41, caret=(600, 500), caret_gap=16)
+
+        overlay._show_at_saved_or_default.assert_called_once_with(41)
+
+    def test_streaming_text_update_keeps_the_session_bubble_anchor_fixed(self):
+        bubble = StreamingBubble.__new__(StreamingBubble)
+        bubble.position = (560, 420)
+        bubble._visible = True
+        bubble._state_text = 1
+        bubble._preview_text = 2
+        bubble.canvas = SimpleNamespace(itemconfigure=lambda *_args, **_kwargs: None)
+
+        bubble.update("first provisional phrase")
+        bubble.update("a longer provisional phrase after text insertion")
+
+        self.assertEqual(bubble.position, (560, 420))
+
+    def test_caret_preview_prefers_above_and_clamps_to_monitor(self):
+        self.assertEqual(
+            caret_overlay_position(
+                600, 500, 0, 0, 1920, 1080, 300, 64, gap=16
+            ),
+            (560, 420),
+        )
+        self.assertEqual(
+            caret_overlay_position(
+                20, 30, 0, 0, 1920, 1080, 300, 64, gap=16
+            ),
+            (8, 46),
+        )
+
     def test_overlay_native_show_never_activates_target_window(self):
         calls = []
 
@@ -257,6 +337,26 @@ class LiveCommitterTests(unittest.TestCase):
         self.assertTrue(final.conflict)
         self.assertEqual(final.text_to_insert, "")
         self.assertEqual(final.committed_text, "the quick brown")
+
+    def test_finalization_appends_tail_after_harmless_formatting_revision(self):
+        live = LiveCommitter(holdback_words=0)
+        committed = live.accept_stable("okay this is working")
+        self.assertEqual(committed.text_to_insert, "okay this is working")
+
+        final = live.finalize("Okay, this is working now")
+
+        self.assertFalse(final.conflict)
+        self.assertEqual(final.text_to_insert, " now")
+        self.assertEqual(final.committed_text, "okay this is working now")
+
+    def test_finalization_preserves_new_punctuation_before_uncommitted_tail(self):
+        live = LiveCommitter(holdback_words=0)
+        live.accept_stable("hello world")
+
+        final = live.finalize("Hello world, again")
+
+        self.assertFalse(final.conflict)
+        self.assertEqual(final.text_to_insert, ", again")
 
     def test_short_command_phrase_never_streams_before_final(self):
         live = LiveCommitter(holdback_words=3)

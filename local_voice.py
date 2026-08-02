@@ -11,9 +11,10 @@ import time
 import tkinter as tk
 import wave
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from ctypes import wintypes
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 import sounddevice as sd
@@ -28,9 +29,23 @@ from dictation_features import (
     parse_voice_command,
     prepare_transcript,
     spoken_replacement_is_exact,
+    suppress_inferred_trailing_period,
     transcript_needs_trailing_separator,
 )
-from dictation_overlay import DictationOverlay
+from dictation_overlay import DictationOverlay, StreamingBubble, clamp_overlay_size
+from drew_local_voice.plugins import load_extensions
+from drew_local_voice.performance import (
+    PerformancePresetRegistry,
+    built_in_performance_presets,
+)
+from drew_local_voice.models import (
+    BUILT_IN_MODELS,
+    configured_model_choices,
+    estimated_model_vram_mb,
+    validate_model_identifier,
+)
+from drew_local_voice.settings_ui import SchemaSettingsDialog
+from drew_local_voice.tray import SystemTrayIcon
 from streaming_dictation import StreamResult, StreamingDictation, tail_is_quiet
 
 try:
@@ -99,7 +114,7 @@ MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 VK_SPACE = 0x20
 DEFAULT_HOTKEY = "Ctrl + Alt + Space"
-MODEL_CHOICES = ("base.en", "distil-large-v3.5")
+MODEL_CHOICES = BUILT_IN_MODELS
 HOTKEY_CHOICES = (
     DEFAULT_HOTKEY,
     "F8",
@@ -125,6 +140,7 @@ class AppConfig:
     device_index: Optional[int] = None
     device_name: str = PREFERRED_MICROPHONE
     model_name: str = "base.en"
+    custom_model_ids: str = ""
     custom_vocabulary: str = ""
     custom_replacements: str = ""
     compute_device: str = "cpu"
@@ -136,14 +152,31 @@ class AppConfig:
     show_overlay: bool = True
     overlay_x: Optional[int] = None
     overlay_y: Optional[int] = None
+    overlay_width: int = 300
+    overlay_height: int = 64
+    streaming_bubble: bool = True
+    bubble_width: int = 420
+    bubble_opacity: float = 0.82
     automatic_punctuation: bool = True
     filter_profanity: bool = False
     command_wait_seconds: float = 0.6
     auto_stop_on_silence: bool = True
-    silence_timeout_seconds: float = 2.0
-    capture_tail_grace_seconds: float = 0.12
+    silence_timeout_seconds: float = 3.0
+    capture_tail_grace_seconds: float = 0.40
+    suppress_inferred_trailing_period: bool = True
+    allow_quiet_tail_reuse: bool = False
+    performance_preset: str = "reliable_stream"
+    allow_experimental_performance: bool = False
+    preview_near_caret: bool = True
+    preview_offset_pixels: float = 16.0
     smart_continuation: bool = True
     continuation_window_seconds: float = 30.0
+    active_profile: str = "automatic"
+    auto_profile: bool = True
+    plugins_enabled: bool = True
+    plugin_entry_points: bool = True
+    plugin_directory: str = "plugins"
+    advanced_settings: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def load(cls) -> "AppConfig":
@@ -152,6 +185,8 @@ class AppConfig:
             loaded = cls(**{k: data[k] for k in asdict(cls()).keys() if k in data})
             if loaded.hotkey not in HOTKEY_CHOICES:
                 loaded.hotkey = DEFAULT_HOTKEY
+            if not isinstance(loaded.advanced_settings, dict):
+                loaded.advanced_settings = {}
             return loaded
         except (FileNotFoundError, OSError, ValueError, TypeError):
             return cls()
@@ -219,6 +254,39 @@ def _focused_native_window() -> int:
     return int(foreground)
 
 
+def window_process_metadata(hwnd: int) -> tuple[str, str]:
+    """Return executable basename and title without third-party process access."""
+    if os.name != "nt" or not hwnd:
+        return "", ""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
+    title_length = int(user32.GetWindowTextLengthW(hwnd))
+    title_buffer = ctypes.create_unicode_buffer(max(1, title_length + 1))
+    user32.GetWindowTextW(hwnd, title_buffer, len(title_buffer))
+
+    process_id = ctypes.c_ulong()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
+    handle = kernel32.OpenProcess(0x1000, False, process_id.value)
+    if not handle:
+        return "", title_buffer.value
+    try:
+        capacity = ctypes.c_ulong(32768)
+        executable_buffer = ctypes.create_unicode_buffer(capacity.value)
+        if not kernel32.QueryFullProcessImageNameW(
+            handle,
+            0,
+            executable_buffer,
+            ctypes.byref(capacity),
+        ):
+            return "", title_buffer.value
+        executable = Path(executable_buffer.value).name.lower()
+        return executable, title_buffer.value
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _ime_is_active(hwnd: int) -> bool:
     if not hwnd:
         return False
@@ -246,6 +314,87 @@ def create_uia_automation():
         UIAutomationClient.CUIAutomation,
         interface=UIAutomationClient.IUIAutomation,
     )
+
+
+class _GuiThreadInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
+def native_caret_screen_position(target_window: int) -> Optional[tuple[int, int]]:
+    if os.name != "nt" or not target_window:
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        process_id = wintypes.DWORD()
+        thread_id = user32.GetWindowThreadProcessId(
+            int(target_window), ctypes.byref(process_id)
+        )
+        if not thread_id:
+            return None
+        info = _GuiThreadInfo()
+        info.cbSize = ctypes.sizeof(_GuiThreadInfo)
+        if not user32.GetGUIThreadInfo(thread_id, ctypes.byref(info)):
+            return None
+        caret_window = int(info.hwndCaret or 0)
+        if not caret_window:
+            return None
+        point = wintypes.POINT(info.rcCaret.left, info.rcCaret.bottom)
+        if not user32.ClientToScreen(caret_window, ctypes.byref(point)):
+            return None
+        return int(point.x), int(point.y)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def uia_caret_screen_position() -> Optional[tuple[int, int]]:
+    if os.name != "nt":
+        return None
+    try:
+        automation = create_uia_automation()
+        from comtypes.gen import UIAutomationClient
+
+        element = automation.GetFocusedElement()
+        if element is None:
+            return None
+        caret_range = None
+        try:
+            pattern = element.GetCurrentPattern(UIAutomationClient.UIA_TextPattern2Id)
+            pattern2 = pattern.QueryInterface(
+                UIAutomationClient.IUIAutomationTextPattern2
+            )
+            result = pattern2.GetCaretRange()
+            caret_range = result[-1] if isinstance(result, tuple) else result
+        except Exception:
+            pattern = element.GetCurrentPattern(UIAutomationClient.UIA_TextPatternId)
+            text_pattern = pattern.QueryInterface(
+                UIAutomationClient.IUIAutomationTextPattern
+            )
+            selection = text_pattern.GetSelection()
+            if selection is not None and int(selection.Length) > 0:
+                caret_range = selection.GetElement(0)
+        if caret_range is None:
+            return None
+        rectangles = tuple(caret_range.GetBoundingRectangles() or ())
+        if len(rectangles) < 4:
+            return None
+        x, y, _width, height = rectangles[:4]
+        return int(round(float(x))), int(round(float(y) + float(height)))
+    except Exception:
+        return None
+
+
+def focused_caret_screen_position(target_window: int) -> Optional[tuple[int, int]]:
+    return native_caret_screen_position(target_window) or uia_caret_screen_position()
 
 
 def uia_control_is_editable(
@@ -372,16 +521,16 @@ def choose_runtime_profile(
     minimum_free_vram_mb: int = 2_048,
     model_name: str = "base.en",
 ) -> RuntimeProfile:
-    selected_model = model_name if model_name in MODEL_CHOICES else "base.en"
-    required_vram_mb = (
-        max(minimum_free_vram_mb, 4_096)
-        if selected_model == "distil-large-v3.5"
-        else minimum_free_vram_mb
+    try:
+        selected_model = validate_model_identifier(model_name)
+    except ValueError:
+        selected_model = "base.en"
+    required_vram_mb = max(
+        minimum_free_vram_mb,
+        estimated_model_vram_mb(selected_model),
     )
     if cuda_available and free_vram_mb >= required_vram_mb:
-        model_label = (
-            "High accuracy" if selected_model == "distil-large-v3.5" else "Instant"
-        )
+        model_label = "High accuracy" if required_vram_mb >= 4_096 else "Instant"
         return RuntimeProfile(
             model_name=selected_model,
             device="cuda",
@@ -590,11 +739,13 @@ class AudioRecorder:
         device_index: int,
         sample_rate: int = SAMPLE_RATE,
         capture_rate: Optional[int] = None,
+        callback_block_ms: float = 100.0,
     ):
         self.device_index = device_index
         self.sample_rate = sample_rate
         self.capture_rate = int(capture_rate or sample_rate)
         self._capture_rate_explicit = capture_rate is not None
+        self.callback_block_ms = max(10.0, float(callback_block_ms))
         self._chunks: list[np.ndarray] = []
         self._chunks_lock = threading.Lock()
         self._stream: Optional[sd.InputStream] = None
@@ -628,7 +779,7 @@ class AudioRecorder:
             samplerate=self.capture_rate,
             dtype="float32",
             callback=self._callback,
-            blocksize=max(1, int(self.capture_rate * 0.1)),
+            blocksize=max(1, int(self.capture_rate * self.callback_block_ms / 1000.0)),
         )
         self._stream.start()
         self.started_at = time.monotonic()
@@ -991,6 +1142,34 @@ class LocalVoiceApp:
         self.root.minsize(820, 720)
         self.root.configure(bg="#080b14")
         self.config = AppConfig.load()
+        plugin_path = Path(self.config.plugin_directory).expanduser()
+        if not plugin_path.is_absolute():
+            plugin_path = APP_DIR / plugin_path
+        self.extensions, self.plugin_report = load_extensions(
+            plugin_path if self.config.plugins_enabled else None,
+            include_entry_points=(
+                self.config.plugins_enabled and self.config.plugin_entry_points
+            ),
+        )
+        self.settings_registry = self.extensions.settings
+        self.profile_registry = self.extensions.profiles
+        self.performance_presets = PerformancePresetRegistry(
+            built_in_performance_presets()
+        )
+        try:
+            self.active_dictation_profile = self.profile_registry.resolve(
+                explicit_id=self.config.active_profile,
+            )
+        except KeyError:
+            self.config.active_profile = "automatic"
+            self.active_dictation_profile = self.profile_registry.get("general")
+        append_runtime_event(
+            "extensions_loaded",
+            loaded_plugins=len(self.plugin_report.loaded),
+            failed_plugins=len(self.plugin_report.failed),
+            registered_profiles=len(self.profile_registry.all()),
+            registered_settings=len(self.settings_registry.to_schema()),
+        )
         self.devices = list_input_devices()
         self.config.device_index = choose_saved_device(
             self.devices,
@@ -1014,6 +1193,7 @@ class LocalVoiceApp:
         self.engine_ready = threading.Event()
         self.closing = threading.Event()
         self.engine_warmup_thread: Optional[threading.Thread] = None
+        self._pending_model_rollback: Optional[tuple[str, RuntimeProfile]] = None
         self.finalizer_thread: Optional[threading.Thread] = None
         self.streaming: Optional[StreamingDictation] = None
         self.recorder: Optional[AudioRecorder] = None
@@ -1047,6 +1227,27 @@ class LocalVoiceApp:
             self._show_settings,
             position=overlay_position,
             on_position_changed=self._save_overlay_position,
+            size=(self.config.overlay_width, self.config.overlay_height),
+            on_size_changed=self._save_overlay_size,
+        )
+        self.streaming_bubble = StreamingBubble(
+            self.root,
+            width=self.config.bubble_width,
+            opacity=self.config.bubble_opacity,
+        )
+        self.tray_icon = SystemTrayIcon(
+            self.root,
+            APP_DIR / "assets" / "drew-local-voice-tray.ico",
+            on_toggle_dictation=self._toggle_from_tray,
+            on_open_settings=self._show_settings,
+            on_toggle_flyout=self._toggle_flyout_visibility,
+        )
+        self.tray_icon.start()
+        append_runtime_event(
+            "tray_icon_started",
+            pid=os.getpid(),
+            started=bool(self.tray_icon.started.is_set()),
+            error_type=("" if self.tray_icon.error is None else "tray_start_failed"),
         )
         self._hotkey_callback = lambda: self._post_to_ui(self._toggle_from_hotkey)
         self.hotkey = GlobalHotkey(self._hotkey_callback, self.config.hotkey)
@@ -1061,6 +1262,21 @@ class LocalVoiceApp:
     def _toggle_from_overlay(self) -> None:
         self.toggle_recording(True)
 
+    def _toggle_from_tray(self, target_window: int) -> None:
+        if self.busy:
+            self._set_status("Still transcribing the previous recording", "working")
+        elif self.recording:
+            self.stop_recording()
+        else:
+            self.start_recording(True, target_window_override=target_window)
+
+    def _toggle_flyout_visibility(self) -> None:
+        shell = getattr(self.overlay, "shell", None)
+        if shell is not None and shell.winfo_viewable():
+            self.overlay.hide()
+        else:
+            self.overlay.show_idle(self.config.hotkey)
+
     def _show_settings(self) -> None:
         self.root.deiconify()
         self.root.lift()
@@ -1073,6 +1289,23 @@ class LocalVoiceApp:
         self.config.overlay_x = int(x)
         self.config.overlay_y = int(y)
         self.config.save()
+
+    def _save_overlay_size(self, width: int, height: int) -> None:
+        self.config.overlay_width, self.config.overlay_height = clamp_overlay_size(
+            width, height
+        )
+        self.config.advanced_settings.update(
+            {
+                "ui.overlay_width": self.config.overlay_width,
+                "ui.overlay_height": self.config.overlay_height,
+            }
+        )
+        self.config.save()
+
+    def _hide_streaming_bubble(self) -> None:
+        bubble = getattr(self, "streaming_bubble", None)
+        if bubble is not None:
+            bubble.hide()
 
     def _build_style(self) -> None:
         style = ttk.Style(self.root)
@@ -1162,12 +1395,13 @@ class LocalVoiceApp:
         self.model_box = ttk.Combobox(
             settings,
             textvariable=self.model_var,
-            values=list(MODEL_CHOICES),
-            state="readonly",
-            width=20,
+            values=list(configured_model_choices(self.config.custom_model_ids)),
+            state="normal",
+            width=30,
         )
         self.model_box.grid(row=1, column=1, sticky="ew", padx=(16, 0), pady=(5, 0))
         self.model_box.bind("<<ComboboxSelected>>", self._change_model)
+        self.model_box.bind("<Return>", self._change_model)
         self.hotkey_var = tk.StringVar(value=self.config.hotkey)
         self.hotkey_box = ttk.Combobox(
             settings,
@@ -1190,10 +1424,14 @@ class LocalVoiceApp:
         )
         self.profanity_var = tk.BooleanVar(value=self.config.filter_profanity)
         self.auto_stop_var = tk.BooleanVar(value=self.config.auto_stop_on_silence)
+        self.smart_continuation_var = tk.BooleanVar(
+            value=self.config.smart_continuation
+        )
         for label, variable in (
             ("Live timestamp-safe typing", self.live_insert_var),
             ("Floating live overlay", self.overlay_var),
             ("Automatic punctuation", self.auto_punctuation_var),
+            ("Smart continuation", self.smart_continuation_var),
             ("Filter profanity", self.profanity_var),
         ):
             check = ttk.Checkbutton(
@@ -1244,8 +1482,54 @@ class LocalVoiceApp:
             "<<ComboboxSelected>>", lambda event: self._save_settings()
         )
 
+        profiles = ttk.Frame(settings, style="Panel.TFrame")
+        profiles.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        ttk.Label(profiles, text="ACTIVE PROFILE", style="Panel.TLabel").pack(
+            side="left", padx=(0, 8)
+        )
+        self.profile_labels = {"Automatic": "automatic"}
+        self.profile_labels.update(
+            {profile.label: profile.id for profile in self.profile_registry.all()}
+        )
+        self.profile_var = tk.StringVar(value="Automatic")
+        self.profile_box = ttk.Combobox(
+            profiles,
+            textvariable=self.profile_var,
+            values=list(self.profile_labels),
+            state="readonly",
+            width=16,
+        )
+        self.profile_box.pack(side="left")
+        self.profile_box.bind(
+            "<<ComboboxSelected>>", lambda _event: self._save_settings()
+        )
+        self.auto_profile_var = tk.BooleanVar(value=self.config.auto_profile)
+        ttk.Checkbutton(
+            profiles,
+            text="Detect application automatically",
+            variable=self.auto_profile_var,
+            command=self._save_settings,
+        ).pack(side="left", padx=(14, 8))
+        plugin_summary = (
+            f"Plugins: {len(self.plugin_report.loaded)} loaded"
+            + (
+                f", {len(self.plugin_report.failed)} failed"
+                if self.plugin_report.failed
+                else ""
+            )
+        )
+        ttk.Label(profiles, text=plugin_summary, style="Sub.TLabel").pack(
+            side="left", padx=(8, 0)
+        )
+        ttk.Button(
+            profiles,
+            text="ADVANCED SETTINGS",
+            style="Secondary.TButton",
+            command=self._show_advanced_settings,
+        ).pack(side="right")
+
         vocabulary = ttk.Frame(settings, style="Panel.TFrame")
-        vocabulary.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        vocabulary.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         ttk.Label(
             vocabulary, text="PERSONAL VOCABULARY", style="Panel.TLabel"
         ).pack(side="left", padx=(0, 8))
@@ -1265,7 +1549,7 @@ class LocalVoiceApp:
 
         replacements = ttk.Frame(settings, style="Panel.TFrame")
         replacements.grid(
-            row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0)
+            row=6, column=0, columnspan=3, sticky="ew", pady=(10, 0)
         )
         ttk.Label(
             replacements,
@@ -1384,13 +1668,27 @@ class LocalVoiceApp:
             self.devices[0]["label"] if self.devices else "No input device found",
         )
         self.device_var.set(selected)
+        self.model_box.configure(
+            values=list(configured_model_choices(self.config.custom_model_ids))
+        )
         self.model_var.set(self.runtime_profile.model_name)
         self.hotkey_var.set(self.config.hotkey)
         self.live_insert_var.set(self.config.live_insert)
         self.overlay_var.set(self.config.show_overlay)
         self.auto_punctuation_var.set(self.config.automatic_punctuation)
+        self.smart_continuation_var.set(self.config.smart_continuation)
         self.profanity_var.set(self.config.filter_profanity)
         self.auto_stop_var.set(self.config.auto_stop_on_silence)
+        selected_profile_label = next(
+            (
+                label
+                for label, profile_id in self.profile_labels.items()
+                if profile_id == self.config.active_profile
+            ),
+            "Automatic",
+        )
+        self.profile_var.set(selected_profile_label)
+        self.auto_profile_var.set(self.config.auto_profile)
         timing = min(
             ((0.3, "Fast"), (0.6, "Normal"), (1.0, "Patient")),
             key=lambda item: abs(item[0] - self.config.command_wait_seconds),
@@ -1417,7 +1715,7 @@ class LocalVoiceApp:
             if hasattr(self, "model_var")
             else self.runtime_profile.model_name
         )
-        if selected_model in MODEL_CHOICES:
+        if selected_model == self.runtime_profile.model_name:
             self.config.model_name = selected_model
         if hasattr(self, "custom_vocabulary_var"):
             self.config.custom_vocabulary = normalize_transcript(
@@ -1433,18 +1731,53 @@ class LocalVoiceApp:
         self.config.automatic_punctuation = bool(
             self.auto_punctuation_var.get()
         )
+        if hasattr(self, "smart_continuation_var"):
+            self.config.smart_continuation = bool(
+                self.smart_continuation_var.get()
+            )
         self.config.filter_profanity = bool(self.profanity_var.get())
         self.config.auto_stop_on_silence = bool(self.auto_stop_var.get())
+        if hasattr(self, "profile_var"):
+            self.config.active_profile = self.profile_labels.get(
+                self.profile_var.get(),
+                "automatic",
+            )
+        if hasattr(self, "auto_profile_var"):
+            self.config.auto_profile = bool(self.auto_profile_var.get())
         self.config.silence_timeout_seconds = {
             "Quick (1.2 s)": 1.2,
             "Normal (2.0 s)": 2.0,
             "Patient (3.0 s)": 3.0,
-        }.get(self.silence_wait_var.get(), 2.0)
+        }.get(
+            self.silence_wait_var.get(),
+            getattr(self.config, "silence_timeout_seconds", 2.0),
+        )
         self.config.command_wait_seconds = {
             "Fast": 0.3,
             "Normal": 0.6,
             "Patient": 1.0,
-        }.get(self.command_wait_var.get(), 0.6)
+        }.get(
+            self.command_wait_var.get(),
+            getattr(self.config, "command_wait_seconds", 0.6),
+        )
+        advanced_settings = getattr(self.config, "advanced_settings", None)
+        if not isinstance(advanced_settings, dict):
+            advanced_settings = {}
+            self.config.advanced_settings = advanced_settings
+        advanced_settings.update(
+            {
+                "general.active_profile": self.config.active_profile,
+                "general.auto_profile": self.config.auto_profile,
+                "typing.live_insert": self.config.live_insert,
+                "typing.smart_continuation": self.config.smart_continuation,
+                "typing.automatic_punctuation": self.config.automatic_punctuation,
+                "endpoint.auto_stop": self.config.auto_stop_on_silence,
+                "endpoint.silence_seconds": self.config.silence_timeout_seconds,
+                "commands.wait_seconds": self.config.command_wait_seconds,
+                "commands.custom_replacements": self.config.custom_replacements,
+                "ui.overlay": self.config.show_overlay,
+            }
+        )
         self.command_debouncer = CommandDebouncer(
             self.config.command_wait_seconds
         )
@@ -1455,8 +1788,187 @@ class LocalVoiceApp:
             elif not self.config.show_overlay:
                 self.overlay.hide()
 
+    def _advanced_setting_values(self) -> dict[str, Any]:
+        values = self.settings_registry.defaults()
+        try:
+            values.update(
+                self.performance_presets.settings_for(self.config.performance_preset)
+            )
+        except KeyError:
+            self.config.performance_preset = "reliable_stream"
+            values.update(
+                self.performance_presets.settings_for("reliable_stream")
+            )
+        values.update(self.config.advanced_settings)
+        values.update(
+            {
+                "general.active_profile": self.config.active_profile,
+                "general.auto_profile": self.config.auto_profile,
+                "general.hotkey": self.config.hotkey,
+                "performance.preset": self.config.performance_preset,
+                "performance.allow_experimental": self.config.allow_experimental_performance,
+                "recognition.model": self.config.model_name,
+                "recognition.additional_models": tuple(
+                    item
+                    for item in configured_model_choices(self.config.custom_model_ids)
+                    if item not in MODEL_CHOICES
+                ),
+                "recognition.device": self.config.compute_device,
+                "recognition.compute_type": self.config.compute_type,
+                "recognition.custom_vocabulary": tuple(
+                    item.strip()
+                    for item in self.config.custom_vocabulary.split(",")
+                    if item.strip()
+                ),
+                "typing.live_insert": self.config.live_insert,
+                "typing.smart_continuation": self.config.smart_continuation,
+                "typing.continuation_window_seconds": self.config.continuation_window_seconds,
+                "typing.automatic_punctuation": self.config.automatic_punctuation,
+                "typing.suppress_inferred_trailing_period": self.config.suppress_inferred_trailing_period,
+                "endpoint.auto_stop": self.config.auto_stop_on_silence,
+                "endpoint.silence_seconds": self.config.silence_timeout_seconds,
+                "endpoint.capture_tail_grace_seconds": self.config.capture_tail_grace_seconds,
+                "finalization.allow_quiet_tail_reuse": self.config.allow_quiet_tail_reuse,
+                "commands.wait_seconds": self.config.command_wait_seconds,
+                "commands.custom_replacements": self.config.custom_replacements,
+                "ui.overlay": self.config.show_overlay,
+                "ui.overlay_width": self.config.overlay_width,
+                "ui.overlay_height": self.config.overlay_height,
+                "ui.streaming_bubble": self.config.streaming_bubble,
+                "ui.bubble_width": self.config.bubble_width,
+                "ui.bubble_opacity": self.config.bubble_opacity,
+                "ui.preview_near_caret": self.config.preview_near_caret,
+                "ui.preview_offset_pixels": self.config.preview_offset_pixels,
+                "plugins.directory": self.config.plugin_directory,
+                "plugins.enabled": self.config.plugins_enabled,
+                "plugins.entry_points": self.config.plugin_entry_points,
+            }
+        )
+        return values
+
+    def _save_advanced_settings(self, values: dict[str, Any]) -> None:
+        requested_preset = str(values["performance.preset"])
+        allow_experimental = bool(values["performance.allow_experimental"])
+        if requested_preset == "experimental_turbo" and not allow_experimental:
+            raise ValueError(
+                "Enable 'Allow experimental speed trade-offs' before selecting Experimental Turbo."
+            )
+        if requested_preset != self.config.performance_preset:
+            values.update(self.performance_presets.settings_for(requested_preset))
+            values["performance.preset"] = requested_preset
+            values["performance.allow_experimental"] = allow_experimental
+        self.config.performance_preset = requested_preset
+        self.config.allow_experimental_performance = allow_experimental
+        additional_models = tuple(values["recognition.additional_models"])
+        for identifier in additional_models:
+            validate_model_identifier(str(identifier))
+        self.config.custom_model_ids = ", ".join(str(item) for item in additional_models)
+        self.model_box.configure(
+            values=list(configured_model_choices(self.config.custom_model_ids))
+        )
+        self.config.advanced_settings = dict(values)
+        requested_model = str(values["recognition.model"])
+        if requested_model != self.config.model_name:
+            self.model_var.set(requested_model)
+            self._change_model()
+            values["recognition.model"] = self.config.model_name
+        requested_hotkey = str(values["general.hotkey"])
+        if requested_hotkey != self.config.hotkey and requested_hotkey in HOTKEY_CHOICES:
+            self.hotkey_var.set(requested_hotkey)
+            self._change_hotkey()
+            values["general.hotkey"] = self.config.hotkey
+
+        self.config.active_profile = str(values["general.active_profile"])
+        self.config.auto_profile = bool(values["general.auto_profile"])
+        self.config.compute_device = str(values["recognition.device"])
+        self.config.compute_type = str(values["recognition.compute_type"])
+        self.config.custom_vocabulary = ", ".join(
+            str(item) for item in values["recognition.custom_vocabulary"]
+        )
+        self.config.live_insert = bool(values["typing.live_insert"])
+        self.config.smart_continuation = bool(values["typing.smart_continuation"])
+        self.config.continuation_window_seconds = float(
+            values["typing.continuation_window_seconds"]
+        )
+        self.config.automatic_punctuation = bool(
+            values["typing.automatic_punctuation"]
+        )
+        self.config.suppress_inferred_trailing_period = bool(
+            values["typing.suppress_inferred_trailing_period"]
+        )
+        self.config.auto_stop_on_silence = bool(values["endpoint.auto_stop"])
+        self.config.silence_timeout_seconds = float(
+            values["endpoint.silence_seconds"]
+        )
+        self.config.capture_tail_grace_seconds = float(
+            values["endpoint.capture_tail_grace_seconds"]
+        )
+        self.config.allow_quiet_tail_reuse = bool(
+            values["finalization.allow_quiet_tail_reuse"]
+        )
+        self.config.command_wait_seconds = float(values["commands.wait_seconds"])
+        self.config.custom_replacements = str(
+            values["commands.custom_replacements"]
+        )
+        self.config.show_overlay = bool(values["ui.overlay"])
+        (
+            self.config.overlay_width,
+            self.config.overlay_height,
+        ) = clamp_overlay_size(
+            int(values["ui.overlay_width"]),
+            int(values["ui.overlay_height"]),
+        )
+        self.config.streaming_bubble = bool(values["ui.streaming_bubble"])
+        self.config.bubble_width = min(
+            max(int(values["ui.bubble_width"]), 280), 900
+        )
+        self.config.bubble_opacity = min(
+            max(float(values["ui.bubble_opacity"]), 0.35), 0.98
+        )
+        self.config.preview_near_caret = bool(values["ui.preview_near_caret"])
+        self.config.preview_offset_pixels = float(values["ui.preview_offset_pixels"])
+        self.config.plugin_directory = str(values["plugins.directory"])
+        self.config.plugins_enabled = bool(values["plugins.enabled"])
+        self.config.plugin_entry_points = bool(values["plugins.entry_points"])
+        self.config.advanced_settings = dict(values)
+        self.config.save()
+        self._select_config_values()
+        self.custom_vocabulary_var.set(self.config.custom_vocabulary)
+        self.custom_replacements_var.set(self.config.custom_replacements)
+        self.backend.hotwords = self.config.custom_vocabulary
+        self.command_debouncer = CommandDebouncer(self.config.command_wait_seconds)
+        self.overlay.width = self.config.overlay_width
+        self.overlay.height = self.config.overlay_height
+        self.streaming_bubble.configure(
+            width=self.config.bubble_width,
+            opacity=self.config.bubble_opacity,
+        )
+        if not self.recording:
+            self.streaming_bubble.hide()
+            if self.config.show_overlay and self.engine_ready.is_set():
+                self.overlay.show_idle(self.config.hotkey)
+            elif not self.config.show_overlay:
+                self.overlay.hide()
+
+    def _show_advanced_settings(self) -> None:
+        dialog = getattr(self, "advanced_settings_dialog", None)
+        if dialog is not None and dialog.window.winfo_exists():
+            dialog.show()
+            return
+        self.advanced_settings_dialog = SchemaSettingsDialog(
+            self.root,
+            self.settings_registry,
+            self._advanced_setting_values(),
+            self._save_advanced_settings,
+        )
+
     def _change_model(self, event=None) -> None:
-        requested = self.model_var.get()
+        try:
+            requested = validate_model_identifier(self.model_var.get())
+        except ValueError as exc:
+            self.model_var.set(self.config.model_name)
+            self._set_status(str(exc), "error")
+            return
         previous = self.config.model_name
         if requested == previous:
             return
@@ -1473,10 +1985,19 @@ class LocalVoiceApp:
         if candidate.model_name != requested or candidate.device != "cuda":
             self.model_var.set(previous)
             self._set_status(
-                f"{requested} needs at least 4 GB free on the RTX 5060 Ti",
+                f"{requested} needs at least {estimated_model_vram_mb(requested) / 1024:.1f} GB free on the RTX 5060 Ti",
                 "error",
             )
             return
+        choices = configured_model_choices(self.config.custom_model_ids)
+        if requested not in choices:
+            custom = [item for item in choices if item not in MODEL_CHOICES]
+            custom.append(requested)
+            self.config.custom_model_ids = ", ".join(custom)
+            self.model_box.configure(
+                values=list(configured_model_choices(self.config.custom_model_ids))
+            )
+        self._pending_model_rollback = (previous, self.runtime_profile)
         self.config.model_name = requested
         self.config.save()
         self.runtime_profile = candidate
@@ -1535,26 +2056,55 @@ class LocalVoiceApp:
         try:
             metrics = self.backend.preload_and_warm(self.runtime_profile)
         except Exception as exc:
-            if self.runtime_profile.device != "cuda":
+            pending_rollback = self._pending_model_rollback
+            if pending_rollback is not None:
+                fallback_reason = str(exc)
+                self.runtime_profile = pending_rollback[1]
+                try:
+                    metrics = self.backend.preload_and_warm(self.runtime_profile)
+                except Exception as fallback_exc:
+                    message = f"Model switch and rollback failed: {fallback_exc}"
+                    self._post_to_ui(lambda current=message: self._finish_error(current))
+                    return
+            elif self.runtime_profile.device != "cuda":
                 message = f"Engine warm-up failed: {exc}"
                 self._post_to_ui(lambda current=message: self._finish_error(current))
                 return
-            fallback_reason = str(exc)
-            self.runtime_profile = choose_runtime_profile(0, False)
-            try:
-                metrics = self.backend.preload_and_warm(self.runtime_profile)
-            except Exception as fallback_exc:
-                message = f"Engine warm-up failed: {fallback_exc}"
-                self._post_to_ui(lambda current=message: self._finish_error(current))
-                return
+            else:
+                fallback_reason = str(exc)
+                self.runtime_profile = choose_runtime_profile(0, False)
+                try:
+                    metrics = self.backend.preload_and_warm(self.runtime_profile)
+                except Exception as fallback_exc:
+                    message = f"Engine warm-up failed: {fallback_exc}"
+                    self._post_to_ui(lambda current=message: self._finish_error(current))
+                    return
         self.engine_ready.set()
         self._post_to_ui(lambda: self._engine_ready_ui(metrics, fallback_reason))
 
     def _engine_ready_ui(self, metrics: dict, fallback_reason: str) -> None:
+        pending_rollback = self._pending_model_rollback
+        rollback_message = ""
+        if fallback_reason and pending_rollback is not None:
+            requested = self.config.model_name
+            self.config.model_name = pending_rollback[0]
+            self.config.save()
+            rollback_message = (
+                f"Could not load {requested}; restored {self.config.model_name}"
+            )
+            append_runtime_event(
+                "model_switch_rolled_back",
+                requested_model=requested,
+                restored_model=self.config.model_name,
+                error_type="model_load_failed",
+            )
+        self._pending_model_rollback = None
         self.model_var.set(self.runtime_profile.model_name)
         total = float(metrics["load_seconds"] + metrics["warm_seconds"])
         self.metrics_var.set(f"Warm and ready • startup {total:.2f}s")
-        if fallback_reason:
+        if rollback_message:
+            self._set_status(rollback_message, "error")
+        elif fallback_reason:
             self._set_status(
                 f"GPU unavailable; {self.runtime_profile.label} is ready",
                 "ready",
@@ -1571,17 +2121,90 @@ class LocalVoiceApp:
         colors = {"ready": "#22d3ee", "recording": "#fb7185", "error": "#fca5a5", "working": "#c4b5fd"}
         self.status_var.set(text)
         self.status_label.configure(fg=colors.get(kind, colors["ready"]))
+        tray = getattr(self, "tray_icon", None)
+        if tray is not None:
+            state = {
+                "ready": "Ready",
+                "recording": "Listening",
+                "working": "Working",
+                "error": "Needs attention",
+            }.get(kind, "Running")
+            tray.update_tooltip(f"Drew Local Voice — {state}")
+
+    def _profile_setting(self, key: str, fallback: Any) -> Any:
+        profile = getattr(self, "active_dictation_profile", None)
+        if profile is not None and key in profile.overrides:
+            return profile.overrides[key]
+        advanced = getattr(self.config, "advanced_settings", {})
+        if isinstance(advanced, dict) and key in advanced:
+            return advanced[key]
+        presets = getattr(self, "performance_presets", None)
+        preset_id = getattr(self.config, "performance_preset", "reliable_stream")
+        if presets is not None:
+            try:
+                preset_settings = presets.settings_for(preset_id)
+            except KeyError:
+                preset_settings = presets.settings_for("reliable_stream")
+            if key in preset_settings:
+                return preset_settings[key]
+        return fallback
+
+    def _resolve_profile_for_target(self, target_window: int) -> None:
+        executable, title = window_process_metadata(target_window)
+        explicit_id = self.config.active_profile
+        if not self.config.auto_profile and explicit_id == "automatic":
+            explicit_id = "general"
+        self.active_dictation_profile = self.profile_registry.resolve(
+            explicit_id=explicit_id,
+            executable=executable if self.config.auto_profile else "",
+            window_title=title if self.config.auto_profile else "",
+        )
+        append_runtime_event(
+            "profile_resolved",
+            profile_id=self.active_dictation_profile.id,
+            executable=executable,
+            auto_profile=bool(self.config.auto_profile),
+        )
+
+    def _effective_replacements(self) -> dict[str, str]:
+        extensions = getattr(self, "extensions", None)
+        replacements = (
+            extensions.commands.replacements() if extensions is not None else {}
+        )
+        replacements.update(
+            parse_custom_replacements(
+                getattr(self.config, "custom_replacements", "")
+            )
+        )
+        return replacements
 
     def _prepare_dictated_text(self, text: str) -> str:
         terms = DEFAULT_PROFANITY_TERMS if self.config.filter_profanity else ()
-        replacements = parse_custom_replacements(
-            getattr(self.config, "custom_replacements", "")
-        )
-        return prepare_transcript(
+        replacements = self._effective_replacements()
+        prepared = prepare_transcript(
             text,
-            automatic_punctuation=self.config.automatic_punctuation,
+            automatic_punctuation=bool(
+                self._profile_setting(
+                    "typing.automatic_punctuation",
+                    self.config.automatic_punctuation,
+                )
+            ),
             profanity_terms=terms,
             custom_replacements=replacements,
+        )
+        return suppress_inferred_trailing_period(
+            prepared,
+            text,
+            enabled=bool(
+                self._profile_setting(
+                    "typing.suppress_inferred_trailing_period",
+                    getattr(
+                        self.config,
+                        "suppress_inferred_trailing_period",
+                        True,
+                    ),
+                )
+            ),
         )
 
     def _contextualize_prepared_text(self, prepared: str):
@@ -1591,7 +2214,10 @@ class LocalVoiceApp:
         )
         preceding = (
             getattr(self, "session_preceding_text", "")
-            if getattr(self.config, "smart_continuation", True)
+            if self._profile_setting(
+                "typing.smart_continuation",
+                getattr(self.config, "smart_continuation", True),
+            )
             else ""
         )
         return contextualize_transcript(
@@ -1702,7 +2328,10 @@ class LocalVoiceApp:
         self._set_status(
             f"Recording locally… {elapsed:.1f}s — {phase}", "recording"
         )
-        self.root.after(80, self._meter_tick)
+        self.root.after(
+            int(self._profile_setting("ui.meter_interval_ms", 80.0)),
+            self._meter_tick,
+        )
 
     def _toggle_from_hotkey(self) -> None:
         self.toggle_recording(True)
@@ -1716,9 +2345,17 @@ class LocalVoiceApp:
         else:
             self.start_recording(from_hotkey)
 
-    def start_recording(self, from_hotkey: bool) -> None:
+    def start_recording(
+        self,
+        from_hotkey: bool,
+        target_window_override: Optional[int] = None,
+    ) -> None:
         target_window = (
-            int(ctypes.windll.user32.GetForegroundWindow()) if os.name == "nt" else 0
+            int(target_window_override)
+            if target_window_override
+            else int(ctypes.windll.user32.GetForegroundWindow())
+            if os.name == "nt"
+            else 0
         )
         append_runtime_event(
             "recording_start",
@@ -1729,30 +2366,94 @@ class LocalVoiceApp:
             auto_insert=bool(self.config.hotkey_auto_insert),
         )
         self._save_settings()
+        self._resolve_profile_for_target(target_window)
         if self.config.device_index is None:
             self._set_status("No microphone is available", "error")
             return
         try:
-            self.recorder = AudioRecorder(self.config.device_index)
+            self.recorder = AudioRecorder(
+                self.config.device_index,
+                callback_block_ms=float(
+                    self._profile_setting("audio.callback_block_ms", 100.0)
+                ),
+            )
             self.recorder.start()
         except Exception as exc:
             self._set_status(f"Microphone failed: {exc}", "error")
             return
         self.recording = True
         self.speech_end_detector = SpeechEndDetector(
-            silence_seconds=self.config.silence_timeout_seconds,
-            require_recognized_speech=True,
+            silence_seconds=float(
+                self._profile_setting(
+                    "endpoint.silence_seconds",
+                    self.config.silence_timeout_seconds,
+                )
+            ),
+            min_speech_seconds=float(
+                self._profile_setting("endpoint.minimum_speech_seconds", 0.30)
+            ),
+            rms_threshold=float(
+                self._profile_setting("endpoint.rms_threshold", 0.002)
+            ),
+            require_recognized_speech=bool(
+                self._profile_setting("endpoint.require_recognized_speech", True)
+            ),
         )
         self.streaming = StreamingDictation(
             self.backend,
             self.runtime_profile,
             on_partial=self._queue_partial,
             on_error=self._queue_stream_error,
-            interval_seconds=0.35,
-            min_audio_seconds=0.75,
-            min_new_audio_seconds=0.30,
-            timestamp_stability_lag_seconds=0.45,
-            timestamp_holdback_words=2,
+            interval_seconds=float(
+                self._profile_setting("streaming.interval_seconds", 0.35)
+            ),
+            min_audio_seconds=float(
+                self._profile_setting("streaming.minimum_audio_seconds", 0.75)
+            ),
+            min_new_audio_seconds=float(
+                self._profile_setting("streaming.minimum_new_audio_seconds", 0.30)
+            ),
+            max_quiet_tail_seconds=float(
+                self._profile_setting("endpoint.quiet_tail_reuse_seconds", 0.05)
+            ),
+            quiet_rms_threshold=float(
+                self._profile_setting("streaming.quiet_tail_rms_threshold", 0.003)
+            ),
+            max_partial_audio_seconds=float(
+                self._profile_setting(
+                    "streaming.maximum_partial_audio_seconds",
+                    45.0,
+                )
+            ),
+            allow_quiet_tail_reuse=(
+                bool(
+                    self._profile_setting(
+                        "finalization.allow_quiet_tail_reuse",
+                        getattr(self.config, "allow_quiet_tail_reuse", False),
+                    )
+                )
+                and bool(
+                    getattr(self.config, "allow_experimental_performance", False)
+                )
+            ),
+            timestamp_stability_lag_seconds=float(
+                self._profile_setting("streaming.stability_lag_seconds", 0.45)
+            ),
+            timestamp_holdback_words=int(
+                self._profile_setting("streaming.holdback_words", 2)
+            ),
+            timestamp_tolerance_seconds=float(
+                self._profile_setting("streaming.timestamp_tolerance_seconds", 0.45)
+            ),
+            final_decoding_mode=str(
+                self._profile_setting(
+                    "finalization.decoding_mode",
+                    "fast_full_buffer",
+                )
+            ),
+            final_worker_wait_seconds=float(
+                self._profile_setting("finalization.worker_wait_seconds", 3.0)
+            ),
         )
         self.streaming.start(self.recorder)
         self.hotkey_started_recording = from_hotkey
@@ -1762,7 +2463,12 @@ class LocalVoiceApp:
         self.live_insertion_suspended = False
         continuation_window = max(
             0.0,
-            float(getattr(self.config, "continuation_window_seconds", 30.0)),
+            float(
+                self._profile_setting(
+                    "typing.continuation_window_seconds",
+                    getattr(self.config, "continuation_window_seconds", 30.0),
+                )
+            ),
         )
         same_recent_target = bool(
             target_window
@@ -1776,7 +2482,19 @@ class LocalVoiceApp:
         self.last_recognized_partial = ""
         self.record_button.configure(text="STOP & TRANSCRIBE")
         if from_hotkey and self.config.show_overlay:
+            caret = (
+                focused_caret_screen_position(self.target_window)
+                if self.config.preview_near_caret
+                else None
+            )
             self.overlay.show(self.target_window)
+            if self.config.streaming_bubble:
+                self.streaming_bubble.begin(
+                    self.target_window,
+                    caret=caret,
+                    caret_gap=int(self.config.preview_offset_pixels),
+                    fallback_position=self.overlay.position,
+                )
             foreground_after_overlay = int(ctypes.windll.user32.GetForegroundWindow())
             append_runtime_event(
                 "overlay_shown",
@@ -1828,6 +2546,8 @@ class LocalVoiceApp:
         )
         if self.config.show_overlay:
             self.overlay.update_partial(prepared)
+            if self.config.streaming_bubble:
+                self.streaming_bubble.update(prepared)
         append_runtime_event(
             "partial_received",
             pid=os.getpid(),
@@ -1841,8 +2561,15 @@ class LocalVoiceApp:
         if stable_command and self.hotkey_started_recording:
             if self.config.show_overlay:
                 self.overlay.update_partial(
-                    f"Command: {result.text}", state="COMMAND RECOGNIZED"
+                    f"Command: {result.text}",
+                    state="COMMAND RECOGNIZED",
+                    target_window=self.target_window,
                 )
+                if self.config.streaming_bubble:
+                    self.streaming_bubble.update(
+                        f"Command: {result.text}",
+                        state="COMMAND RECOGNIZED",
+                    )
             self.stop_recording()
             return
 
@@ -1871,6 +2598,11 @@ class LocalVoiceApp:
                 self.overlay.update_partial(
                     prepared, state="LIVE INSERT PAUSED • REVIEW FINAL"
                 )
+                if self.config.streaming_bubble:
+                    self.streaming_bubble.update(
+                        prepared,
+                        state="LIVE INSERT PAUSED",
+                    )
             return
         if not decision.text_to_insert:
             return
@@ -1894,6 +2626,11 @@ class LocalVoiceApp:
                     prepared,
                     state=f"INSERTION PAUSED • {reason.replace('_', ' ').upper()}",
                 )
+                if self.config.streaming_bubble:
+                    self.streaming_bubble.update(
+                        prepared,
+                        state="INSERTION PAUSED",
+                    )
             return
         try:
             payload = decision.text_to_insert
@@ -1926,7 +2663,12 @@ class LocalVoiceApp:
         self.record_button.configure(text="TRANSCRIBING…", state="disabled")
         grace_seconds = max(
             0.0,
-            float(getattr(self.config, "capture_tail_grace_seconds", 0.12)),
+            float(
+                self._profile_setting(
+                    "endpoint.capture_tail_grace_seconds",
+                    getattr(self.config, "capture_tail_grace_seconds", 0.12),
+                )
+            ),
         )
         if grace_seconds:
             self.root.after(
@@ -1947,6 +2689,8 @@ class LocalVoiceApp:
         self.meter_var.set(0)
         if self.config.show_overlay:
             self.overlay.finalizing()
+            if self.config.streaming_bubble:
+                self.streaming_bubble.finalizing()
         if elapsed < 0.35 or samples.size < SAMPLE_RATE // 4:
             if stream:
                 stream.cancel()
@@ -2011,6 +2755,7 @@ class LocalVoiceApp:
         self.busy = False
         self.finalizer_thread = None
         self.streaming = None
+        self._hide_streaming_bubble()
         self.record_button.configure(text="START DICTATION", state="normal")
         if not text:
             if self.config.show_overlay:
@@ -2019,9 +2764,7 @@ class LocalVoiceApp:
             return
 
         command = parse_voice_command(text)
-        replacements = parse_custom_replacements(
-            getattr(self.config, "custom_replacements", "")
-        )
+        replacements = self._effective_replacements()
         exact_literal = spoken_replacement_is_exact(text, replacements)
         prepared_context = self._contextualize_prepared_text(
             self._prepare_dictated_text(text)
@@ -2083,7 +2826,7 @@ class LocalVoiceApp:
                     payload = decision.text_to_insert
                     if not self.session_live_payload and prepared_context.prefix:
                         payload = prepared_context.prefix + payload
-                    if transcript_needs_trailing_separator(
+                    if self._profile_setting("typing.trailing_space", True) and transcript_needs_trailing_separator(
                         prepared,
                         exact_literal=exact_literal,
                     ):
@@ -2141,6 +2884,7 @@ class LocalVoiceApp:
         self.recording = False
         self.finalizer_thread = None
         self.streaming = None
+        self._hide_streaming_bubble()
         self.transcript_label_var.set("LAST TRANSCRIPT")
         self.record_button.configure(text="START DICTATION", state="normal")
         if self.config.show_overlay:
@@ -2210,9 +2954,15 @@ class LocalVoiceApp:
                     thread.join()
         finally:
             self.hotkey.stop()
+            tray = getattr(self, "tray_icon", None)
+            if tray:
+                tray.stop()
             overlay = getattr(self, "overlay", None)
             if overlay:
                 overlay.destroy()
+            bubble = getattr(self, "streaming_bubble", None)
+            if bubble:
+                bubble.destroy()
             self.root.destroy()
 
 
