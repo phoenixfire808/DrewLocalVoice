@@ -1,0 +1,48 @@
+{
+  "profile": {
+    "model_name": "base.en",
+    "device": "cuda",
+    "compute_type": "int8_float16",
+    "device_index": 0,
+    "label": "Instant \u2014 RTX 5060"
+  },
+  "free_vram_before_mb": 8007,
+  "warmup": {
+    "ready": true,
+    "profile": "Instant \u2014 RTX 5060",
+    "load_seconds": 1.7072,
+    "warm_seconds": 0.9759
+  },
+  "warm_slices": [
+    {
+      "audio_seconds": 1.5,
+      "inference_seconds": 0.381,
+      "text": "And so my"
+    },
+    {
+      "audio_seconds": 2.5,
+      "inference_seconds": 0.2621,
+      "text": "And so my fellow Americans!"
+    },
+    {
+      "audio_seconds": 5.0,
+      "inference_seconds": 0.2469,
+      "text": "And so my fellow Americans ask not"
+    },
+    {
+      "audio_seconds": 11.0,
+      "inference_seconds": 0.598,
+      "text": "And so my fellow Americans asked not what your country can do for you, asked what you can do for your country."
+    }
+  ],
+  "streaming": {
+    "partial_text": "And so my fellow Americans asked not what your country can do for you, asked what you can do for your country.",
+    "quiet_tail_reused": true,
+    "quiet_stop_to_text_seconds": 0.0,
+    "forced_final_reused": false,
+    "forced_stop_to_text_seconds": 0.719,
+    "forced_wall_seconds": 0.7147,
+    "final_text": "And so my fellow Americans asked not what your country can do for you, asked what you can do for your country.",
+    "match_ratio": 0.9725
+  }
+}

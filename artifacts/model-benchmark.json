@@ -1,0 +1,31 @@
+{
+  "expected": "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+  "device": "cpu",
+  "compute_type": "int8",
+  "results": [
+    {
+      "model": "tiny.en",
+      "text": "And so, my fellow Americans ask not what your country can do for you ask what you can do for your country.",
+      "match_ratio": 0.9907,
+      "load_seconds": 1.654,
+      "transcribe_seconds": 1.441,
+      "wall_seconds": 3.096
+    },
+    {
+      "model": "base.en",
+      "text": "And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+      "match_ratio": 0.9953,
+      "load_seconds": 0.906,
+      "transcribe_seconds": 2.085,
+      "wall_seconds": 2.991
+    },
+    {
+      "model": "small.en",
+      "text": "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+      "match_ratio": 1.0,
+      "load_seconds": 2.395,
+      "transcribe_seconds": 6.879,
+      "wall_seconds": 9.274
+    }
+  ]
+}

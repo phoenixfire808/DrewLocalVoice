@@ -1,0 +1,4 @@
+faster-whisper==1.2.1
+numpy>=2.0,<3
+sounddevice==0.5.5
+pywin32>=306

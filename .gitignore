@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environments and packaging
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Runtime/private local state
+config.json
+runtime-events.jsonl
+*.log
+*.tmp
+
+# Audio is private or requires explicit redistribution review
+artifacts/*.wav
+recordings/
+
+# Models and caches
+models/
+.cache/
+*.bin
+*.ct2

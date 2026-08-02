@@ -1,0 +1,44 @@
+{
+  "model": "distil-large-v3.5",
+  "free_vram_before_mb": 7725,
+  "free_vram_warm_mb": 6519,
+  "estimated_model_vram_mb": 1206,
+  "warmup": {
+    "ready": true,
+    "profile": "candidate",
+    "load_seconds": 6.890673199959565,
+    "warm_seconds": 0.8941134000197053
+  },
+  "short_chunks": [
+    {
+      "audio_seconds": 1.5,
+      "wall_seconds": 0.4841,
+      "inference_seconds": 0.4839,
+      "text": "And so my fellow"
+    },
+    {
+      "audio_seconds": 2.5,
+      "wall_seconds": 0.9235,
+      "inference_seconds": 0.4914,
+      "text": "And so, my fellow Americans."
+    },
+    {
+      "audio_seconds": 5.0,
+      "wall_seconds": 0.9886,
+      "inference_seconds": 0.5362,
+      "text": "And so, my fellow Americans, ask not."
+    },
+    {
+      "audio_seconds": 11.0,
+      "wall_seconds": 1.2201,
+      "inference_seconds": 0.7486,
+      "text": "And so, my fellow Americans, ask not what your country can do for you. Ask what you can do for your country."
+    }
+  ],
+  "final": {
+    "wall_seconds": 1.4983,
+    "inference_seconds": 1.4981,
+    "text": "And so my fellow Americans, ask not what your country can do for you. Ask what you can do for your country.",
+    "match_ratio": 0.986
+  }
+}
