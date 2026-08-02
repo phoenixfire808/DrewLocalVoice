@@ -6,6 +6,8 @@ import tkinter as tk
 from ctypes import wintypes
 from typing import Callable, Optional
 
+from drew_local_voice.theme import ThemePalette, build_palette
+
 
 def overlay_position(
     screen_width: int,
@@ -95,6 +97,42 @@ def dragged_overlay_position(
     )
 
 
+def anchored_bubble_position(
+    anchor_x: int,
+    anchor_y: int,
+    work_left: int,
+    work_top: int,
+    work_right: int,
+    work_bottom: int,
+    bubble_width: int,
+    bubble_height: int,
+    *,
+    offset_x: int = 18,
+    offset_y: int = -88,
+) -> tuple[int, int]:
+    """Place a bubble at a persisted offset from one session anchor."""
+    return clamp_overlay_position(
+        int(anchor_x) + int(offset_x),
+        int(anchor_y) + int(offset_y),
+        work_left,
+        work_top,
+        work_right,
+        work_bottom,
+        bubble_width,
+        bubble_height,
+    )
+
+
+def bubble_offset_for_position(
+    position_x: int,
+    position_y: int,
+    *,
+    anchor_x: int,
+    anchor_y: int,
+) -> tuple[int, int]:
+    return int(position_x) - int(anchor_x), int(position_y) - int(anchor_y)
+
+
 def clamp_overlay_size(
     width: int,
     height: int,
@@ -142,11 +180,25 @@ def show_window_no_activate(
     user32=None,
 ) -> bool:
     """Show a topmost indicator without taking focus from the dictation target."""
-    user32 = user32 or ctypes.windll.user32
+    native_user32 = user32 is None
+    if native_user32:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
     SW_SHOWNOACTIVATE = 4
     SWP_NOACTIVATE = 0x0010
     SWP_SHOWWINDOW = 0x0040
-    HWND_TOPMOST = -1
+    HWND_TOPMOST = wintypes.HWND(-1) if native_user32 else -1
     user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
     return bool(
         user32.SetWindowPos(
@@ -185,6 +237,7 @@ class DictationOverlay:
         on_position_changed: Optional[Callable[[int, int], None]] = None,
         size: Optional[tuple[int, int]] = None,
         on_size_changed: Optional[Callable[[int, int], None]] = None,
+        palette: Optional[ThemePalette] = None,
     ):
         self.root = root
         self.on_toggle = on_toggle
@@ -193,13 +246,14 @@ class DictationOverlay:
         self.on_position_changed = on_position_changed
         self.width, self.height = clamp_overlay_size(*(size or (self.WIDTH, self.HEIGHT)))
         self.on_size_changed = on_size_changed
+        self.palette = palette or build_palette("dark", "violet")
         self._drag_origin: Optional[tuple[int, int, int, int]] = None
         self._resize_origin: Optional[tuple[int, int, int, int]] = None
         self._recording = False
         self.window = tk.Toplevel(root)
         self.window.withdraw()
         self.window.overrideredirect(True)
-        self.window.configure(bg="#080b14")
+        self.window.configure(bg=self.palette.window)
         self.window.attributes("-topmost", True)
         try:
             self.window.attributes("-alpha", self.OPACITY)
@@ -208,8 +262,8 @@ class DictationOverlay:
 
         self.shell = tk.Frame(
             self.window,
-            bg="#111827",
-            highlightbackground="#7c3aed",
+            bg=self.palette.surface,
+            highlightbackground=self.palette.accent,
             highlightthickness=1,
             padx=10,
             pady=7,
@@ -217,13 +271,13 @@ class DictationOverlay:
         )
         self.shell.pack(fill="both", expand=True)
 
-        self.top = tk.Frame(self.shell, bg="#111827", cursor="fleur")
+        self.top = tk.Frame(self.shell, bg=self.palette.surface, cursor="fleur")
         self.top.pack(fill="x")
         self.status_dot = tk.Label(
             self.top,
             text="●",
-            bg="#111827",
-            fg="#34d399",
+            bg=self.palette.surface,
+            fg=self.palette.success,
             font=("Segoe UI", 10),
             cursor="fleur",
         )
@@ -232,8 +286,8 @@ class DictationOverlay:
         self.state_label = tk.Label(
             self.top,
             textvariable=self.state_var,
-            bg="#111827",
-            fg="#22d3ee",
+            bg=self.palette.surface,
+            fg=self.palette.accent_soft,
             font=("Segoe UI Semibold", 9),
             cursor="fleur",
         )
@@ -254,32 +308,32 @@ class DictationOverlay:
         self.text_label = tk.Label(
             self.top,
             textvariable=self.text_var,
-            bg="#111827",
-            fg="#dbeafe",
+            bg=self.palette.surface,
+            fg=self.palette.text,
             font=("Segoe UI", 9),
             anchor="e",
             cursor="fleur",
         )
         self.text_label.pack(side="right", fill="x", expand=True, padx=(8, 0))
 
-        self.bottom = tk.Frame(self.shell, bg="#111827")
+        self.bottom = tk.Frame(self.shell, bg=self.palette.surface)
         self.bottom.pack(fill="x", pady=(8, 0), side="bottom")
         self.meter = tk.Canvas(
             self.bottom,
             height=4,
-            bg="#1e293b",
+            bg=self.palette.meter_trough,
             highlightthickness=0,
             bd=0,
         )
         self.meter.pack(side="left", fill="x", expand=True)
         self._meter_fill = self.meter.create_rectangle(
-            0, 0, 0, 4, fill="#22d3ee", outline=""
+            0, 0, 0, 4, fill=self.palette.accent, outline=""
         )
         self.resize_grip = tk.Label(
             self.bottom,
             text="◢",
-            bg="#111827",
-            fg="#64748b",
+            bg=self.palette.surface,
+            fg=self.palette.muted,
             font=("Segoe UI Symbol", 8),
             cursor="size_nw_se",
             padx=1,
@@ -289,6 +343,7 @@ class DictationOverlay:
         self.resize_grip.bind("<ButtonPress-1>", self._resize_start)
         self.resize_grip.bind("<B1-Motion>", self._resize_motion)
         self.resize_grip.bind("<ButtonRelease-1>", self._resize_end)
+        self.apply_palette(self.palette)
         self.window.update_idletasks()
         self._apply_no_activate_style()
         for drag_handle in (
@@ -308,19 +363,52 @@ class DictationOverlay:
         label = tk.Label(
             self.top,
             text=text,
-            bg="#111827",
-            fg="#cbd5e1",
-            activebackground="#1e293b",
-            activeforeground="#ffffff",
+            bg=self.palette.surface,
+            fg=self.palette.muted,
+            activebackground=self.palette.surface_alt,
+            activeforeground=self.palette.text,
             font=("Segoe UI Symbol", 10),
             cursor="hand2",
             padx=2,
         )
         label.bind("<Button-1>", lambda _event: callback())
-        label.bind("<Enter>", lambda _event: label.configure(bg="#1e293b"))
-        label.bind("<Leave>", lambda _event: label.configure(bg="#111827"))
+        label.bind(
+            "<Enter>",
+            lambda _event: label.configure(bg=self.palette.surface_alt),
+        )
+        label.bind(
+            "<Leave>",
+            lambda _event: label.configure(bg=self.palette.surface),
+        )
         label.accessible_name = accessible_name
         return label
+
+    def apply_palette(self, palette: ThemePalette) -> None:
+        self.palette = palette
+        self.window.configure(bg=palette.window)
+        self.shell.configure(
+            bg=palette.surface,
+            highlightbackground=palette.accent,
+        )
+        self.top.configure(bg=palette.surface)
+        self.bottom.configure(bg=palette.surface)
+        self.status_dot.configure(bg=palette.surface)
+        self.state_label.configure(bg=palette.surface, fg=palette.accent_soft)
+        self.text_label.configure(bg=palette.surface, fg=palette.text)
+        self.resize_grip.configure(bg=palette.surface, fg=palette.muted)
+        self.meter.configure(bg=palette.meter_trough)
+        self.meter.itemconfigure(self._meter_fill, fill=palette.accent)
+        for control in (
+            self.hide_control,
+            self.settings_control,
+            self.action_control,
+        ):
+            control.configure(
+                bg=palette.surface,
+                fg=palette.muted,
+                activebackground=palette.surface_alt,
+                activeforeground=palette.text,
+            )
 
     def _toggle(self) -> None:
         self.on_toggle()
@@ -480,8 +568,8 @@ class DictationOverlay:
         self._recording = False
         self.state_var.set("READY")
         self.text_var.set(hotkey)
-        self.status_dot.configure(fg="#34d399")
-        self.action_control.configure(text="●", fg="#34d399")
+        self.status_dot.configure(fg=self.palette.success)
+        self.action_control.configure(text="●", fg=self.palette.success)
         self.set_meter(0)
         self._show_at_saved_or_default()
 
@@ -495,8 +583,8 @@ class DictationOverlay:
         self._recording = True
         self.state_var.set("LISTENING")
         self.text_var.set("Speak now…")
-        self.status_dot.configure(fg="#fb7185")
-        self.action_control.configure(text="■", fg="#fb7185")
+        self.status_dot.configure(fg=self.palette.danger)
+        self.action_control.configure(text="■", fg=self.palette.danger)
         self.set_meter(0)
         # Caret-adjacent recognition belongs to StreamingBubble. The main
         # control remains at its persisted position for the entire session.
@@ -522,13 +610,13 @@ class DictationOverlay:
 
     def finalizing(self) -> None:
         self.state_var.set("FINALIZING")
-        self.action_control.configure(text="…", fg="#fbbf24")
+        self.action_control.configure(text="…", fg=self.palette.warning)
 
     def error(self, message: str) -> None:
         self.state_var.set("PAUSED")
         self.text_var.set(compact_overlay_text(message))
-        self.status_dot.configure(fg="#fbbf24")
-        self.action_control.configure(text="●", fg="#fbbf24")
+        self.status_dot.configure(fg=self.palette.warning)
+        self.action_control.configure(text="●", fg=self.palette.warning)
 
     def hide(self) -> None:
         self.window.withdraw()
@@ -554,12 +642,19 @@ class StreamingBubble:
         *,
         width: int = WIDTH,
         opacity: float = OPACITY,
+        palette: Optional[ThemePalette] = None,
+        on_offset_changed: Optional[Callable[[int, int], None]] = None,
     ) -> None:
         self.root = root
         self.width = min(max(int(width), 280), 900)
         self.height = self.HEIGHT
         self.opacity = min(max(float(opacity), 0.35), 0.98)
+        self.palette = palette or build_palette("dark", "violet")
+        self.on_offset_changed = on_offset_changed
         self.position: Optional[tuple[int, int]] = None
+        self._anchor: Optional[tuple[int, int]] = None
+        self._work_area: Optional[tuple[int, int, int, int]] = None
+        self._drag_origin: Optional[tuple[int, int, int, int]] = None
         self._visible = False
 
         self.window = tk.Toplevel(root)
@@ -587,8 +682,8 @@ class StreamingBubble:
             self._rounded_points(self.width, self.height, 20),
             smooth=True,
             splinesteps=18,
-            fill="#172033",
-            outline="#7c3aed",
+            fill=self.palette.bubble,
+            outline=self.palette.accent,
             width=1,
         )
         self._state_text = self.canvas.create_text(
@@ -596,7 +691,7 @@ class StreamingBubble:
             17,
             anchor="w",
             text="LISTENING",
-            fill="#67e8f9",
+            fill=self.palette.accent_soft,
             font=("Segoe UI Semibold", 8),
         )
         self._preview_text = self.canvas.create_text(
@@ -605,9 +700,14 @@ class StreamingBubble:
             anchor="w",
             text="",
             width=max(80, self.width - 36),
-            fill="#f8fafc",
+            fill=self.palette.text,
             font=("Segoe UI", 10),
         )
+        self.apply_palette(self.palette)
+        self.canvas.configure(cursor="fleur")
+        self.canvas.bind("<ButtonPress-1>", self._drag_start)
+        self.canvas.bind("<B1-Motion>", self._drag_motion)
+        self.canvas.bind("<ButtonRelease-1>", self._drag_end)
         self.window.update_idletasks()
         self._apply_no_activate_style()
 
@@ -663,15 +763,19 @@ class StreamingBubble:
         caret: Optional[tuple[int, int]] = None,
         caret_gap: int = 16,
         fallback_position: Optional[tuple[int, int]] = None,
+        offset: tuple[int, int] = (18, -88),
     ) -> None:
         work_area = self._work_area_for_target(target_window)
+        self._work_area = work_area
+        self._anchor = caret
         if caret is not None:
-            self.position = caret_overlay_position(
+            self.position = anchored_bubble_position(
                 *caret,
                 *work_area,
                 self.width,
                 self.height,
-                gap=caret_gap,
+                offset_x=int(offset[0]),
+                offset_y=int(offset[1]),
             )
         elif fallback_position is not None:
             self.position = clamp_overlay_position(
@@ -690,6 +794,55 @@ class StreamingBubble:
         self._visible = False
         self.window.withdraw()
 
+    def _drag_start(self, event) -> None:
+        if self.position is None:
+            return
+        self._drag_origin = (
+            int(self.position[0]),
+            int(self.position[1]),
+            int(event.x_root),
+            int(event.y_root),
+        )
+
+    def _drag_motion(self, event) -> None:
+        if self._drag_origin is None or self._work_area is None:
+            return
+        x, y = dragged_overlay_position(
+            *self._drag_origin,
+            int(event.x_root),
+            int(event.y_root),
+        )
+        x, y = clamp_overlay_position(
+            x,
+            y,
+            *self._work_area,
+            self.width,
+            self.height,
+        )
+        self.position = (x, y)
+        self.window.geometry(f"{self.width}x{self.height}+{max(0, x)}+{max(0, y)}")
+        if os.name == "nt" and getattr(self, "_visible", False):
+            show_window_no_activate(
+                self._native_hwnd(), x, y, self.width, self.height
+            )
+
+    def _drag_end(self, event) -> None:
+        if self._drag_origin is None:
+            return
+        self._drag_motion(event)
+        self._drag_origin = None
+        if (
+            self.position is not None
+            and self._anchor is not None
+            and self.on_offset_changed is not None
+        ):
+            offset_x, offset_y = bubble_offset_for_position(
+                *self.position,
+                anchor_x=self._anchor[0],
+                anchor_y=self._anchor[1],
+            )
+            self.on_offset_changed(offset_x, offset_y)
+
     def configure(self, *, width: int, opacity: float) -> None:
         self.width = min(max(int(width), 280), 900)
         self.opacity = min(max(float(opacity), 0.35), 0.98)
@@ -706,6 +859,16 @@ class StreamingBubble:
             self.window.attributes("-alpha", self.opacity)
         except tk.TclError:
             pass
+
+    def apply_palette(self, palette: ThemePalette) -> None:
+        self.palette = palette
+        self.canvas.itemconfigure(
+            self._shape,
+            fill=palette.bubble,
+            outline=palette.accent,
+        )
+        self.canvas.itemconfigure(self._state_text, fill=palette.accent_soft)
+        self.canvas.itemconfigure(self._preview_text, fill=palette.text)
 
     def update(self, text: str, state: str = "LISTENING") -> None:
         if not text.strip() or self.position is None:

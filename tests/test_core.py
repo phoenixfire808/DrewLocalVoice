@@ -35,6 +35,7 @@ from local_voice import (
     normalize_transcript,
     uia_control_is_editable,
     probe_gpu_free_vram_mb,
+    preferred_bubble_anchor,
     replace_hotkey,
     resample_audio,
     resolve_hotkey,
@@ -44,6 +45,14 @@ from local_voice import (
 
 
 class CoreTests(unittest.TestCase):
+    def test_bubble_anchor_prefers_text_caret_then_falls_back_to_mouse(self):
+        self.assertEqual(
+            preferred_bubble_anchor((600, 500), (900, 700)),
+            (600, 500),
+        )
+        self.assertEqual(preferred_bubble_anchor(None, (900, 700)), (900, 700))
+        self.assertIsNone(preferred_bubble_anchor(None, None))
+
     def test_app_preparation_suppresses_inferred_period_but_preserves_internal_dot(self):
         app = LocalVoiceApp.__new__(LocalVoiceApp)
         app.config = AppConfig(
@@ -190,6 +199,9 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(config.streaming_bubble)
         self.assertEqual(config.bubble_width, 420)
         self.assertAlmostEqual(config.bubble_opacity, 0.82)
+        self.assertEqual((config.bubble_offset_x, config.bubble_offset_y), (18, -88))
+        self.assertEqual(config.theme_mode, "dark")
+        self.assertEqual(config.accent_color, "violet")
 
     def test_sendinput_structure_matches_native_windows_abi(self):
         expected_size = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
@@ -255,6 +267,63 @@ class CoreTests(unittest.TestCase):
 
         type_unicode.assert_called_once_with("hello", 41)
         self.assertEqual(app.session_live_payload, "hello")
+
+    def test_review_mode_previews_partial_without_typing_then_commits_complete_final(self):
+        class Widget:
+            def configure(self, **_kwargs):
+                pass
+
+            def delete(self, *_args):
+                pass
+
+            def insert(self, *_args):
+                pass
+
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.recording = True
+        app.speech_end_detector = None
+        app.last_recognized_partial = ""
+        app.transcript_label_var = SimpleNamespace(set=lambda _value: None)
+        app.metrics_var = SimpleNamespace(set=lambda _value: None)
+        app.text = Widget()
+        app.record_button = Widget()
+        app.config = AppConfig(show_overlay=False, live_insert=False)
+        app.active_dictation_profile = None
+        app.command_debouncer = SimpleNamespace(update=lambda _text: None)
+        app.hotkey_started_recording = True
+        app.live_insertion_suspended = False
+        app.live_committer = LiveCommitter(holdback_words=2)
+        app.target_window = 41
+        app._target_is_active = lambda target: target == 41
+        app._set_status = lambda *_args: None
+        app.session_live_payload = ""
+        app.session_preceding_text = ""
+        app.last_inserted_payload = ""
+        app.last_inserted_target = 0
+        app.last_inserted_at = 0.0
+
+        partial = StreamResult(
+            text="all of the visible ending",
+            processed_samples=32_000,
+            inference_seconds=0.08,
+            completed_at=1.0,
+            stable_text="all of the",
+        )
+        with patch("local_voice.type_unicode") as send:
+            app._show_partial(partial)
+            send.assert_not_called()
+            app._finish_transcription(
+                "all of the visible ending is committed",
+                {"stop_to_text_seconds": 0.01, "reused_partial": False},
+                0.5,
+                True,
+                41,
+            )
+
+        send.assert_called_once_with(
+            "all of the visible ending is committed ",
+            41,
+        )
 
     def test_main_hides_large_window_before_building_application(self):
         events = []
@@ -412,8 +481,8 @@ class CoreTests(unittest.TestCase):
 
         self.assertIsNotNone(automation)
 
-    def test_live_insert_defaults_to_timestamp_safe_enabled(self):
-        self.assertTrue(AppConfig().live_insert)
+    def test_live_insert_defaults_to_review_then_complete_commit(self):
+        self.assertFalse(AppConfig().live_insert)
 
     def test_save_settings_preserves_selected_timestamp_live_value(self):
         class Value:

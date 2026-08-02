@@ -3,6 +3,8 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 from drew_local_voice.commands import CommandDefinition, CommandRegistry
 from drew_local_voice.plugins import ExtensionRegistry, PluginManager
@@ -22,9 +24,60 @@ from drew_local_voice.settings import (
     SettingsRegistry,
     built_in_settings,
 )
+from drew_local_voice.settings_ui import (
+    SECTION_ORDER,
+    SchemaSettingsDialog,
+    wheel_scroll_units,
+)
+from drew_local_voice.theme import build_palette
 
 
 class ModularPlatformTests(unittest.TestCase):
+    def test_interface_settings_are_immediately_reachable(self):
+        self.assertEqual(SECTION_ORDER[:2], ("General", "Interface"))
+
+    def test_mouse_wheel_and_trackpad_deltas_produce_vertical_scroll_units(self):
+        self.assertEqual(wheel_scroll_units(120), -1)
+        self.assertEqual(wheel_scroll_units(-120), 1)
+        self.assertEqual(wheel_scroll_units(240), -2)
+        self.assertEqual(wheel_scroll_units(1), -1)
+        self.assertEqual(wheel_scroll_units(0), 0)
+
+    def test_settings_dialog_routes_wheel_page_and_edge_navigation_to_selected_tab(self):
+        dialog = SchemaSettingsDialog.__new__(SchemaSettingsDialog)
+        canvas = Mock()
+        dialog.notebook = SimpleNamespace(select=lambda: "selected-tab")
+        dialog.canvases = {"selected-tab": canvas}
+
+        self.assertEqual(
+            dialog._on_mousewheel(SimpleNamespace(delta=-120)),
+            "break",
+        )
+        dialog._on_button_scroll(SimpleNamespace(), -1)
+        dialog._scroll_pages(SimpleNamespace(), 1)
+        dialog._scroll_edge(SimpleNamespace(), 1.0)
+
+        self.assertEqual(
+            canvas.yview_scroll.call_args_list,
+            [
+                call(1, "units"),
+                call(-1, "units"),
+                call(1, "pages"),
+            ],
+        )
+        canvas.yview_moveto.assert_called_once_with(1.0)
+
+    def test_theme_palettes_support_dark_light_system_resolution_and_accents(self):
+        dark = build_palette("dark", "violet")
+        light = build_palette("light", "violet")
+        system_dark = build_palette("system", "cyan", system_uses_light=False)
+        cyan_dark = build_palette("dark", "cyan")
+
+        self.assertNotEqual(dark.window, light.window)
+        self.assertNotEqual(dark.text, light.text)
+        self.assertEqual(system_dark.mode, "dark")
+        self.assertEqual(system_dark.accent, cyan_dark.accent)
+        self.assertNotEqual(dark.accent, cyan_dark.accent)
     def test_custom_model_catalog_accepts_ids_and_local_paths_without_duplicates(self):
         choices = configured_model_choices(
             "Systran/faster-whisper-large-v3, base.en, C:/models/my-ct2"
@@ -78,6 +131,8 @@ class ModularPlatformTests(unittest.TestCase):
         self.assertIn("recognition.additional_models", settings)
         self.assertIn("ui.overlay_width", settings)
         self.assertIn("ui.overlay_height", settings)
+        self.assertIn("ui.theme", settings)
+        self.assertIn("ui.accent_color", settings)
         self.assertIn("ui.streaming_bubble", settings)
         self.assertIn("ui.bubble_width", settings)
         self.assertIn("ui.bubble_opacity", settings)

@@ -45,6 +45,7 @@ from drew_local_voice.models import (
     validate_model_identifier,
 )
 from drew_local_voice.settings_ui import SchemaSettingsDialog
+from drew_local_voice.theme import apply_ttk_theme, build_palette
 from drew_local_voice.tray import SystemTrayIcon
 from streaming_dictation import StreamResult, StreamingDictation, tail_is_quiet
 
@@ -148,7 +149,7 @@ class AppConfig:
     hotkey_auto_insert: bool = True
     hotkey: str = DEFAULT_HOTKEY
     performance_mode: str = "instant"
-    live_insert: bool = True
+    live_insert: bool = False
     show_overlay: bool = True
     overlay_x: Optional[int] = None
     overlay_y: Optional[int] = None
@@ -157,6 +158,10 @@ class AppConfig:
     streaming_bubble: bool = True
     bubble_width: int = 420
     bubble_opacity: float = 0.82
+    bubble_offset_x: int = 18
+    bubble_offset_y: int = -88
+    theme_mode: str = "dark"
+    accent_color: str = "violet"
     automatic_punctuation: bool = True
     filter_profanity: bool = False
     command_wait_seconds: float = 0.6
@@ -185,6 +190,16 @@ class AppConfig:
             loaded = cls(**{k: data[k] for k in asdict(cls()).keys() if k in data})
             if loaded.hotkey not in HOTKEY_CHOICES:
                 loaded.hotkey = DEFAULT_HOTKEY
+            if loaded.theme_mode not in ("system", "dark", "light"):
+                loaded.theme_mode = "dark"
+            if loaded.accent_color not in (
+                "violet",
+                "cyan",
+                "blue",
+                "emerald",
+                "rose",
+            ):
+                loaded.accent_color = "violet"
             if not isinstance(loaded.advanced_settings, dict):
                 loaded.advanced_settings = {}
             return loaded
@@ -395,6 +410,22 @@ def uia_caret_screen_position() -> Optional[tuple[int, int]]:
 
 def focused_caret_screen_position(target_window: int) -> Optional[tuple[int, int]]:
     return native_caret_screen_position(target_window) or uia_caret_screen_position()
+
+
+def cursor_screen_position() -> Optional[tuple[int, int]]:
+    if os.name != "nt":
+        return None
+    point = wintypes.POINT()
+    if not ctypes.windll.user32.GetCursorPos(ctypes.byref(point)):
+        return None
+    return int(point.x), int(point.y)
+
+
+def preferred_bubble_anchor(
+    caret: Optional[tuple[int, int]],
+    mouse: Optional[tuple[int, int]],
+) -> Optional[tuple[int, int]]:
+    return caret or mouse
 
 
 def uia_control_is_editable(
@@ -1140,7 +1171,6 @@ class LocalVoiceApp:
         self.root.title(f"{APP_NAME} — Local Dictation")
         self.root.geometry("940x820")
         self.root.minsize(820, 720)
-        self.root.configure(bg="#080b14")
         self.config = AppConfig.load()
         plugin_path = Path(self.config.plugin_directory).expanduser()
         if not plugin_path.is_absolute():
@@ -1229,11 +1259,14 @@ class LocalVoiceApp:
             on_position_changed=self._save_overlay_position,
             size=(self.config.overlay_width, self.config.overlay_height),
             on_size_changed=self._save_overlay_size,
+            palette=self.palette,
         )
         self.streaming_bubble = StreamingBubble(
             self.root,
             width=self.config.bubble_width,
             opacity=self.config.bubble_opacity,
+            palette=self.palette,
+            on_offset_changed=self._save_bubble_offset,
         )
         self.tray_icon = SystemTrayIcon(
             self.root,
@@ -1302,68 +1335,64 @@ class LocalVoiceApp:
         )
         self.config.save()
 
+    def _save_bubble_offset(self, offset_x: int, offset_y: int) -> None:
+        self.config.bubble_offset_x = int(offset_x)
+        self.config.bubble_offset_y = int(offset_y)
+        self.config.advanced_settings.update(
+            {
+                "ui.bubble_offset_x": self.config.bubble_offset_x,
+                "ui.bubble_offset_y": self.config.bubble_offset_y,
+            }
+        )
+        self.config.save()
+
     def _hide_streaming_bubble(self) -> None:
         bubble = getattr(self, "streaming_bubble", None)
         if bubble is not None:
             bubble.hide()
 
     def _build_style(self) -> None:
-        style = ttk.Style(self.root)
-        style.theme_use("clam")
-        style.configure("App.TFrame", background="#080b14")
-        style.configure("Panel.TFrame", background="#111827")
-        style.configure(
-            "Title.TLabel",
-            background="#080b14",
-            foreground="#f8fafc",
-            font=("Segoe UI Semibold", 22),
+        self.palette = build_palette(
+            self.config.theme_mode,
+            self.config.accent_color,
         )
-        style.configure(
-            "Sub.TLabel",
-            background="#080b14",
-            foreground="#94a3b8",
-            font=("Segoe UI", 11),
+        self.style = apply_ttk_theme(self.root, self.palette)
+
+    def _status_color(self, kind: str) -> str:
+        return {
+            "ready": self.palette.accent,
+            "recording": self.palette.danger,
+            "error": self.palette.danger,
+            "working": self.palette.accent_soft,
+        }.get(kind, self.palette.accent)
+
+    def _apply_theme(self) -> None:
+        self.palette = build_palette(
+            self.config.theme_mode,
+            self.config.accent_color,
         )
-        style.configure(
-            "Panel.TLabel",
-            background="#111827",
-            foreground="#dbeafe",
-            font=("Segoe UI Semibold", 10),
-        )
-        style.configure("TCombobox", font=("Segoe UI", 10), padding=7)
-        style.configure(
-            "TCombobox",
-            fieldbackground="#0b1220",
-            background="#1e293b",
-            foreground="#f8fafc",
-            arrowcolor="#22d3ee",
-        )
-        style.map("TCombobox", fieldbackground=[("readonly", "#0b1220")], foreground=[("readonly", "#f8fafc")])
-        style.configure(
-            "Primary.TButton",
-            font=("Segoe UI Semibold", 12),
-            padding=(18, 12),
-            background="#7c3aed",
-            foreground="#ffffff",
-            bordercolor="#a78bfa",
-        )
-        style.map("Primary.TButton", background=[("active", "#8b5cf6"), ("disabled", "#334155")])
-        style.configure(
-            "Secondary.TButton",
-            font=("Segoe UI Semibold", 9),
-            padding=(11, 7),
-            background="#1e293b",
-            foreground="#dbeafe",
-            bordercolor="#334155",
-        )
-        style.map("Secondary.TButton", background=[("active", "#334155")])
-        style.configure(
-            "Ready.Horizontal.TProgressbar",
-            troughcolor="#1e293b",
-            background="#22d3ee",
-            lightcolor="#22d3ee",
-            darkcolor="#22d3ee",
-        )
+        self.style = apply_ttk_theme(self.root, self.palette)
+        if hasattr(self, "status_label"):
+            self.status_label.configure(
+                bg=self.palette.window,
+                fg=self._status_color(getattr(self, "_status_kind", "ready")),
+            )
+        if hasattr(self, "text"):
+            self.text.configure(
+                bg=self.palette.field,
+                fg=self.palette.text,
+                insertbackground=self.palette.accent,
+                selectbackground=self.palette.accent,
+            )
+        overlay = getattr(self, "overlay", None)
+        if overlay is not None:
+            overlay.apply_palette(self.palette)
+        bubble = getattr(self, "streaming_bubble", None)
+        if bubble is not None:
+            bubble.apply_palette(self.palette)
+        dialog = getattr(self, "advanced_settings_dialog", None)
+        if dialog is not None and dialog.window.winfo_exists():
+            dialog.apply_palette(self.palette)
 
     def _build_ui(self) -> None:
         outer = ttk.Frame(self.root, style="App.TFrame", padding=24)
@@ -1428,7 +1457,7 @@ class LocalVoiceApp:
             value=self.config.smart_continuation
         )
         for label, variable in (
-            ("Live timestamp-safe typing", self.live_insert_var),
+            ("Type while speaking (advanced)", self.live_insert_var),
             ("Floating live overlay", self.overlay_var),
             ("Automatic punctuation", self.auto_punctuation_var),
             ("Smart continuation", self.smart_continuation_var),
@@ -1614,8 +1643,8 @@ class LocalVoiceApp:
         self.status_label = tk.Label(
             outer,
             textvariable=self.status_var,
-            bg="#080b14",
-            fg="#22d3ee",
+            bg=self.palette.window,
+            fg=self.palette.accent,
             font=("Segoe UI Semibold", 11),
             anchor="w",
         )
@@ -1629,10 +1658,10 @@ class LocalVoiceApp:
             text_panel,
             wrap="word",
             height=6,
-            bg="#0b1220",
-            fg="#f8fafc",
-            insertbackground="#22d3ee",
-            selectbackground="#7c3aed",
+            bg=self.palette.field,
+            fg=self.palette.text,
+            insertbackground=self.palette.accent,
+            selectbackground=self.palette.accent,
             relief="flat",
             font=("Segoe UI", 13),
             padx=14,
@@ -1775,6 +1804,8 @@ class LocalVoiceApp:
                 "endpoint.silence_seconds": self.config.silence_timeout_seconds,
                 "commands.wait_seconds": self.config.command_wait_seconds,
                 "commands.custom_replacements": self.config.custom_replacements,
+                "ui.theme": self.config.theme_mode,
+                "ui.accent_color": self.config.accent_color,
                 "ui.overlay": self.config.show_overlay,
             }
         )
@@ -1831,6 +1862,8 @@ class LocalVoiceApp:
                 "finalization.allow_quiet_tail_reuse": self.config.allow_quiet_tail_reuse,
                 "commands.wait_seconds": self.config.command_wait_seconds,
                 "commands.custom_replacements": self.config.custom_replacements,
+                "ui.theme": self.config.theme_mode,
+                "ui.accent_color": self.config.accent_color,
                 "ui.overlay": self.config.show_overlay,
                 "ui.overlay_width": self.config.overlay_width,
                 "ui.overlay_height": self.config.overlay_height,
@@ -1839,6 +1872,8 @@ class LocalVoiceApp:
                 "ui.bubble_opacity": self.config.bubble_opacity,
                 "ui.preview_near_caret": self.config.preview_near_caret,
                 "ui.preview_offset_pixels": self.config.preview_offset_pixels,
+                "ui.bubble_offset_x": self.config.bubble_offset_x,
+                "ui.bubble_offset_y": self.config.bubble_offset_y,
                 "plugins.directory": self.config.plugin_directory,
                 "plugins.enabled": self.config.plugins_enabled,
                 "plugins.entry_points": self.config.plugin_entry_points,
@@ -1910,6 +1945,8 @@ class LocalVoiceApp:
         self.config.custom_replacements = str(
             values["commands.custom_replacements"]
         )
+        self.config.theme_mode = str(values["ui.theme"])
+        self.config.accent_color = str(values["ui.accent_color"])
         self.config.show_overlay = bool(values["ui.overlay"])
         (
             self.config.overlay_width,
@@ -1927,11 +1964,14 @@ class LocalVoiceApp:
         )
         self.config.preview_near_caret = bool(values["ui.preview_near_caret"])
         self.config.preview_offset_pixels = float(values["ui.preview_offset_pixels"])
+        self.config.bubble_offset_x = int(values["ui.bubble_offset_x"])
+        self.config.bubble_offset_y = int(values["ui.bubble_offset_y"])
         self.config.plugin_directory = str(values["plugins.directory"])
         self.config.plugins_enabled = bool(values["plugins.enabled"])
         self.config.plugin_entry_points = bool(values["plugins.entry_points"])
         self.config.advanced_settings = dict(values)
         self.config.save()
+        self._apply_theme()
         self._select_config_values()
         self.custom_vocabulary_var.set(self.config.custom_vocabulary)
         self.custom_replacements_var.set(self.config.custom_replacements)
@@ -1960,6 +2000,8 @@ class LocalVoiceApp:
             self.settings_registry,
             self._advanced_setting_values(),
             self._save_advanced_settings,
+            palette=self.palette,
+            palette_provider=lambda: self.palette,
         )
 
     def _change_model(self, event=None) -> None:
@@ -2118,9 +2160,9 @@ class LocalVoiceApp:
             self.overlay.show_idle(self.config.hotkey)
 
     def _set_status(self, text: str, kind: str = "ready") -> None:
-        colors = {"ready": "#22d3ee", "recording": "#fb7185", "error": "#fca5a5", "working": "#c4b5fd"}
+        self._status_kind = kind
         self.status_var.set(text)
-        self.status_label.configure(fg=colors.get(kind, colors["ready"]))
+        self.status_label.configure(fg=self._status_color(kind))
         tray = getattr(self, "tray_icon", None)
         if tray is not None:
             state = {
@@ -2487,13 +2529,18 @@ class LocalVoiceApp:
                 if self.config.preview_near_caret
                 else None
             )
+            bubble_anchor = preferred_bubble_anchor(caret, cursor_screen_position())
             self.overlay.show(self.target_window)
             if self.config.streaming_bubble:
                 self.streaming_bubble.begin(
                     self.target_window,
-                    caret=caret,
+                    caret=bubble_anchor,
                     caret_gap=int(self.config.preview_offset_pixels),
                     fallback_position=self.overlay.position,
+                    offset=(
+                        int(self.config.bubble_offset_x),
+                        int(self.config.bubble_offset_y),
+                    ),
                 )
             foreground_after_overlay = int(ctypes.windll.user32.GetForegroundWindow())
             append_runtime_event(

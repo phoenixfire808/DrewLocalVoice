@@ -19,6 +19,8 @@ from dictation_features import (
 from dictation_overlay import (
     DictationOverlay,
     StreamingBubble,
+    anchored_bubble_position,
+    bubble_offset_for_position,
     caret_overlay_position,
     clamp_overlay_size,
     clamp_overlay_position,
@@ -29,6 +31,7 @@ from dictation_overlay import (
     overlay_position_in_work_area,
     show_window_no_activate,
 )
+from drew_local_voice.theme import build_palette
 
 
 class DictationLanguageTests(unittest.TestCase):
@@ -197,6 +200,7 @@ class DictationLanguageTests(unittest.TestCase):
         overlay.text_var = SimpleNamespace(set=lambda _value: None)
         overlay.status_dot = SimpleNamespace(configure=lambda **_kwargs: None)
         overlay.action_control = SimpleNamespace(configure=lambda **_kwargs: None)
+        overlay.palette = build_palette("dark", "violet")
         overlay.set_meter = lambda _value: None
         overlay._show_at_saved_or_default = Mock()
 
@@ -216,6 +220,44 @@ class DictationLanguageTests(unittest.TestCase):
         bubble.update("a longer provisional phrase after text insertion")
 
         self.assertEqual(bubble.position, (560, 420))
+
+    def test_bubble_uses_adjustable_offset_from_session_caret_or_mouse_anchor(self):
+        self.assertEqual(
+            anchored_bubble_position(
+                600, 500, 0, 0, 1920, 1080, 420, 68, offset_x=18, offset_y=-88
+            ),
+            (618, 412),
+        )
+        self.assertEqual(
+            anchored_bubble_position(
+                1900, 1070, 0, 0, 1920, 1080, 420, 68, offset_x=18, offset_y=12
+            ),
+            (1492, 1004),
+        )
+
+    def test_dragged_bubble_position_persists_as_anchor_relative_offset(self):
+        self.assertEqual(
+            bubble_offset_for_position(710, 360, anchor_x=600, anchor_y=500),
+            (110, -140),
+        )
+
+    def test_dragging_visible_bubble_updates_persisted_anchor_offset(self):
+        saved = Mock()
+        geometry = Mock()
+        bubble = StreamingBubble.__new__(StreamingBubble)
+        bubble.width = 420
+        bubble.height = 68
+        bubble.position = (618, 412)
+        bubble._anchor = (600, 500)
+        bubble._work_area = (0, 0, 1920, 1080)
+        bubble._drag_origin = (618, 412, 100, 100)
+        bubble.on_offset_changed = saved
+        bubble.window = SimpleNamespace(geometry=geometry)
+
+        bubble._drag_end(SimpleNamespace(x_root=120, y_root=90))
+
+        self.assertEqual(bubble.position, (638, 402))
+        saved.assert_called_once_with(38, -98)
 
     def test_caret_preview_prefers_above_and_clamps_to_monitor(self):
         self.assertEqual(
