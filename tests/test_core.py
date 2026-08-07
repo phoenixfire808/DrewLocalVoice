@@ -8,11 +8,26 @@ import wave
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
-from dictation_features import LiveCommitter
+import local_voice as local_voice_module
+from dictation_features import LiveCommitter, VoiceCommand
 from streaming_dictation import StreamResult
+from drew_local_voice.performance import (
+    PerformancePresetRegistry,
+    built_in_performance_presets,
+)
+from drew_local_voice.context import ContextLensCapture
+from drew_local_voice.ai.preview import PreviewDraft, PreviewGate
+from drew_local_voice.ai.providers import (
+    AIResponse,
+    CancellationSignal,
+    ProviderTimeout,
+)
+from drew_local_voice.profiles import ProfileRegistry, built_in_profiles
+from drew_local_voice.settings import SettingsRegistry, built_in_settings
+from drew_local_voice.workflows import PromptCompiler, SnippetStore, built_in_snippets
 
 from local_voice import (
     AppConfig,
@@ -24,6 +39,7 @@ from local_voice import (
     LocalVoiceApp,
     RuntimeProfile,
     SpeechEndDetector,
+    TRAY_ICON_PATH,
     WhisperBackend,
     create_uia_automation,
     choose_runtime_profile,
@@ -45,6 +61,10 @@ from local_voice import (
 
 
 class CoreTests(unittest.TestCase):
+    def test_taskbar_notification_icon_uses_the_packaged_glitchscribe_asset(self):
+        self.assertEqual(TRAY_ICON_PATH.name, "drew-local-voice-tray.ico")
+        self.assertTrue(TRAY_ICON_PATH.is_file())
+
     def test_bubble_anchor_prefers_text_caret_then_falls_back_to_mouse(self):
         self.assertEqual(
             preferred_bubble_anchor((600, 500), (900, 700)),
@@ -106,7 +126,20 @@ class CoreTests(unittest.TestCase):
         app._target_is_active = lambda _target: True
         app._set_status = lambda *_args: None
 
-        with patch("local_voice.type_unicode") as send:
+        from drew_local_voice.insertion import InsertionResult
+
+        app._insert_text_with_policy = Mock(
+            return_value=InsertionResult(1, 1, reason="ok", method="unicode")
+        )
+        app._remember_last_transcript = Mock()
+        app.pipeline_observer = Mock()
+        app.pipeline_observer.summary.return_value = {"stage_count": 0, "elapsed_ms": 0}
+        app._hide_streaming_bubble = Mock()
+        app.busy = True
+        app.finalizer_thread = None
+        app.streaming = None
+        app.finalization_cancelled = __import__("threading").Event()
+        with patch("local_voice.append_runtime_event"):
             app._finish_transcription(
                 "slash",
                 {"stop_to_text_seconds": 0.01, "reused_partial": False},
@@ -115,7 +148,8 @@ class CoreTests(unittest.TestCase):
                 41,
             )
 
-        send.assert_called_once_with("/", 41)
+        app._insert_text_with_policy.assert_called_once()
+        self.assertEqual(app._insert_text_with_policy.call_args.args[0], "/")
 
     def test_direct_empty_caret_context_beats_stale_same_window_history(self):
         self.assertEqual(
@@ -173,6 +207,15 @@ class CoreTests(unittest.TestCase):
                 read_only=True,
             )
         )
+        self.assertTrue(
+            uia_control_is_editable(
+                50020,
+                keyboard_focusable=True,
+                text_pattern_available=True,
+                value_pattern_available=False,
+                read_only=False,
+            )
+        )
 
     def test_insertion_safety_reports_specific_rejection_reason(self):
         safe, reason = insertion_target_safety(
@@ -191,17 +234,624 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(safe)
         self.assertEqual(reason, "foreground_changed")
 
+    def test_insertion_safety_allows_keyboard_focused_cursor_custom_editor(self):
+        safe, reason = insertion_target_safety(
+            41,
+            inspector=lambda: FocusedTargetInfo(
+                True,
+                False,
+                False,
+                ime_active=False,
+                keyboard_focusable=True,
+                control_type=50025,
+            ),
+            foreground_getter=lambda: 41,
+            process_metadata_getter=lambda _hwnd: ("Cursor.exe", ""),
+        )
+
+        self.assertTrue(safe)
+        self.assertEqual(reason, "safe")
+
+    def test_insertion_safety_restores_foreground_when_allowed(self):
+        restored = {"called": False}
+
+        def restorer(_hwnd: int) -> bool:
+            restored["called"] = True
+            return True
+
+        safe, reason = insertion_target_safety(
+            41,
+            inspector=lambda: FocusedTargetInfo(True, False, True),
+            foreground_getter=lambda: 41 if restored["called"] else 99,
+            allow_foreground_restore=True,
+            foreground_restorer=restorer,
+        )
+        self.assertTrue(restored["called"])
+        self.assertTrue(safe)
+        self.assertEqual(reason, "safe")
+
+    def test_insertion_safety_process_fallback_when_uia_unavailable(self):
+        safe, reason = insertion_target_safety(
+            41,
+            inspector=lambda: FocusedTargetInfo(False, False, False),
+            foreground_getter=lambda: 41,
+            process_metadata_getter=lambda _hwnd: ("cursor.exe", "editor"),
+        )
+        self.assertTrue(safe)
+        self.assertEqual(reason, "safe_process_fallback")
+
+    def test_insertion_safety_password_still_fail_closed(self):
+        safe, reason = insertion_target_safety(
+            41,
+            inspector=lambda: FocusedTargetInfo(
+                True, True, True, ime_active=False, keyboard_focusable=True
+            ),
+            foreground_getter=lambda: 41,
+            process_metadata_getter=lambda _hwnd: ("chrome.exe", ""),
+        )
+        self.assertFalse(safe)
+        self.assertEqual(reason, "password_field")
+
+    def test_insertion_safety_keeps_unknown_custom_controls_blocked(self):
+        safe, reason = insertion_target_safety(
+            41,
+            inspector=lambda: FocusedTargetInfo(
+                True,
+                False,
+                False,
+                ime_active=False,
+                keyboard_focusable=True,
+                control_type=50025,
+            ),
+            foreground_getter=lambda: 41,
+            process_metadata_getter=lambda _hwnd: ("unknown.exe", ""),
+        )
+
+        self.assertFalse(safe)
+        self.assertEqual(reason, "unsupported_control")
+
     def test_overlay_position_defaults_are_persistable(self):
+        # Contract: gpu_vram_reserve_mb default is 512 MiB (Nemotron budget room).
+        # The previous 1024 MiB default predates the explicit-model contract.
         config = AppConfig()
         self.assertIsNone(config.overlay_x)
         self.assertIsNone(config.overlay_y)
-        self.assertEqual((config.overlay_width, config.overlay_height), (300, 64))
+        self.assertEqual((config.overlay_width, config.overlay_height), (300, 92))
         self.assertTrue(config.streaming_bubble)
         self.assertEqual(config.bubble_width, 420)
+        self.assertEqual(getattr(config, "bubble_height", None), 68)
+        self.assertEqual(getattr(config, "bubble_font_size", None), 10)
+        self.assertEqual(getattr(config, "bubble_font_family", None), "Segoe UI")
+        self.assertEqual(getattr(config, "bubble_font_weight", None), "normal")
+        self.assertEqual(getattr(config, "bubble_visual_style", None), "glitch_glass")
+        self.assertEqual(getattr(config, "bubble_text_color_mode", None), "theme")
+        self.assertEqual(getattr(config, "bubble_corner_radius", None), 20)
+        self.assertEqual(getattr(config, "bubble_border_width", None), 1)
+        self.assertEqual(getattr(config, "bubble_max_characters", None), 120)
         self.assertAlmostEqual(config.bubble_opacity, 0.82)
         self.assertEqual((config.bubble_offset_x, config.bubble_offset_y), (18, -88))
         self.assertEqual(config.theme_mode, "dark")
         self.assertEqual(config.accent_color, "violet")
+        self.assertEqual(config.gpu_device_choice, "automatic")
+        self.assertEqual(config.gpu_vram_reserve_mb, 512)
+
+    def test_gpu_vram_reserve_is_clamped_when_config_is_loaded(self):
+        for saved_value, expected in ((-1, 0), (99999, 8192)):
+            with self.subTest(saved_value=saved_value):
+                with tempfile.TemporaryDirectory() as folder:
+                    path = Path(folder) / "config.json"
+                    path.write_text(
+                        json.dumps({"gpu_vram_reserve_mb": saved_value}),
+                        encoding="utf-8",
+                    )
+                    with patch("local_voice.CONFIG_PATH", path):
+                        config = AppConfig.load()
+                self.assertEqual(config.gpu_vram_reserve_mb, expected)
+
+    def test_config_accepts_any_nonnegative_cuda_index_and_rejects_malformed_values(self):
+        cases = (
+            ("cuda:7", "cuda:7"),
+            ("CUDA:003", "cuda:3"),
+            ("cuda", "cuda:0"),
+            ("cuda:-1", "automatic"),
+            ("cuda:abc", "automatic"),
+        )
+        for saved_value, expected in cases:
+            with self.subTest(saved_value=saved_value):
+                with tempfile.TemporaryDirectory() as folder:
+                    path = Path(folder) / "config.json"
+                    path.write_text(
+                        json.dumps({"gpu_device_choice": saved_value}),
+                        encoding="utf-8",
+                    )
+                    with patch("local_voice.CONFIG_PATH", path):
+                        config = AppConfig.load()
+                self.assertEqual(config.gpu_device_choice, expected)
+
+    def test_code_profile_disables_prose_continuation_period_and_spacing(self):
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.config = AppConfig(
+            smart_continuation=True,
+            suppress_inferred_trailing_period=False,
+            advanced_settings={"typing.trailing_space": True},
+        )
+        app.performance_presets = None
+        app.active_dictation_profile = ProfileRegistry(built_in_profiles()).get("code")
+
+        self.assertFalse(app._profile_setting("typing.smart_continuation", True))
+        self.assertTrue(
+            app._profile_setting("typing.suppress_inferred_trailing_period", False)
+        )
+        self.assertFalse(app._profile_setting("typing.trailing_space", True))
+
+    def test_workflow_voice_commands_insert_exact_local_payloads(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = LocalVoiceApp.__new__(LocalVoiceApp)
+            app._target_is_active = lambda _target: True
+            app.last_inserted_payload = ""
+            app.last_inserted_target = 0
+            app.snippet_store = SnippetStore(
+                Path(folder) / "snippets.json",
+                defaults=built_in_snippets(),
+            )
+            app.snippet_store.initialize()
+            app.prompt_compiler = PromptCompiler()
+
+            with patch("local_voice.type_unicode") as type_unicode_mock:
+                self.assertTrue(
+                    app._execute_voice_command(
+                        VoiceCommand("snippet", "Python Main"),
+                        321,
+                    )
+                )
+                snippet_payload = 'if __name__ == "__main__":\n    main()'
+                type_unicode_mock.assert_called_once_with(snippet_payload, 321)
+                self.assertEqual(app.last_inserted_payload, snippet_payload)
+
+                type_unicode_mock.reset_mock()
+                self.assertTrue(
+                    app._execute_voice_command(
+                        VoiceCommand("compile_prompt", "Add retry handling"),
+                        321,
+                    )
+                )
+                compiled_payload = type_unicode_mock.call_args.args[0]
+                self.assertIn("IMPLEMENTATION BRIEF", compiled_payload)
+                self.assertIn("Add retry handling", compiled_payload)
+                self.assertFalse(compiled_payload.endswith(" "))
+                self.assertEqual(app.last_inserted_payload, compiled_payload)
+
+                type_unicode_mock.reset_mock()
+                self.assertFalse(
+                    app._execute_voice_command(
+                        VoiceCommand("snippet", "does not exist"),
+                        321,
+                    )
+                )
+                type_unicode_mock.assert_not_called()
+
+    def test_capture_selection_command_stages_context_without_typing(self):
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app._target_is_active = lambda _target: True
+        app.selected_text_context = None
+        app.selected_text_lens = Mock()
+        captured = ContextLensCapture(
+            lens_id="selected_text",
+            included=True,
+            content="selected API error",
+            source="uia_text_pattern",
+            target_window=654,
+            captured_at=123.0,
+            original_characters=18,
+        )
+        app.selected_text_lens.capture.return_value = captured
+
+        with patch("local_voice.type_unicode") as type_unicode_mock:
+            self.assertTrue(
+                app._execute_voice_command(VoiceCommand("capture_selection"), 654)
+            )
+            type_unicode_mock.assert_not_called()
+        self.assertEqual(app.selected_text_context, captured)
+
+        app.selected_text_lens.capture.return_value = ContextLensCapture(
+            lens_id="selected_text",
+            included=False,
+            content="",
+            source="uia_unavailable",
+            target_window=654,
+            captured_at=124.0,
+            blocked_reason="empty_selection",
+        )
+        self.assertFalse(
+            app._execute_voice_command(VoiceCommand("capture_selection"), 654)
+        )
+        self.assertIsNone(app.selected_text_context)
+
+    def test_explain_selection_stages_preview_without_typing_or_applying(self):
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.config = SimpleNamespace(
+            allow_auxiliary_models=True,
+            auxiliary_model_name="qwen3-coder-local",
+        )
+        app._target_is_active = lambda _target: True
+        app.selected_text_context = ContextLensCapture(
+            lens_id="selected_text",
+            included=True,
+            content="ValueError: invalid token",
+            source="uia_text_pattern",
+            target_window=654,
+            captured_at=123.0,
+            original_characters=25,
+        )
+        app.ai_provider = Mock()
+        app.ai_provider.complete.return_value = AIResponse(
+            text="The parser rejected an invalid token.",
+            provider_label="Local • qwen3-coder-local",
+            model="qwen3-coder-local",
+        )
+        app.preview_gate = PreviewGate()
+        app._show_ai_preview = Mock()
+        app.root = SimpleNamespace(after=lambda _delay, callback: callback())
+
+        with patch("local_voice.type_unicode") as type_unicode_mock:
+            self.assertTrue(
+                app._execute_voice_command(VoiceCommand("explain_selection"), 654)
+            )
+            type_unicode_mock.assert_not_called()
+
+        request = app.ai_provider.complete.call_args.args[0]
+        self.assertEqual(request.instruction, "Explain the selected code or error.")
+        self.assertEqual(request.context, "ValueError: invalid token")
+        draft = app.preview_gate.pending
+        self.assertIsNotNone(draft)
+        self.assertEqual(draft.original, request.context)
+        self.assertEqual(draft.result, "The parser rejected an invalid token.")
+        self.assertEqual(draft.context_lenses, ("Selected Text",))
+        app._show_ai_preview.assert_called_once_with(draft)
+
+        app.selected_text_context = None
+        app.ai_provider.reset_mock()
+        self.assertFalse(
+            app._execute_voice_command(VoiceCommand("explain_selection"), 654)
+        )
+        app.ai_provider.complete.assert_not_called()
+
+    def test_edit_selection_captures_and_stages_a_local_transform_preview(self):
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.config = SimpleNamespace(
+            allow_auxiliary_models=True,
+            auxiliary_model_name="qwen3-coder-local",
+        )
+        app._target_is_active = lambda _target: True
+        app.selected_text_context = None
+        app.selected_text_lens = Mock()
+        captured = ContextLensCapture(
+            lens_id="selected_text",
+            included=True,
+            content="This sentence is much longer than it needs to be.",
+            source="uia_text_pattern",
+            target_window=654,
+            captured_at=123.0,
+            original_characters=49,
+            control_identity="control-654",
+        )
+        app.selected_text_lens.capture.return_value = captured
+        app.ai_provider = Mock()
+        app.ai_provider.complete.return_value = AIResponse(
+            text="This sentence is too long.",
+            provider_label="Local • qwen3-coder-local",
+            model="qwen3-coder-local",
+        )
+        app.ai_cancellation = None
+        app.preview_gate = PreviewGate()
+        app._show_ai_preview = Mock()
+        app.root = SimpleNamespace(after=lambda _delay, callback: callback())
+
+        with patch("local_voice.type_unicode") as type_unicode_mock:
+            self.assertTrue(
+                app._execute_voice_command(
+                    VoiceCommand("edit_selection", "Make this shorter."),
+                    654,
+                )
+            )
+            type_unicode_mock.assert_not_called()
+
+        app.selected_text_lens.capture.assert_called_once_with(654)
+        request = app.ai_provider.complete.call_args.args[0]
+        self.assertEqual(request.instruction, "Make this shorter.")
+        self.assertEqual(request.context, captured.content)
+        self.assertIn("only source material", request.system_prompt)
+        draft = app.preview_gate.pending
+        self.assertIsNotNone(draft)
+        self.assertEqual(draft.original, captured.content)
+        self.assertEqual(draft.result, "This sentence is too long.")
+        self.assertEqual(draft.selection_identity, "control-654")
+        app._show_ai_preview.assert_called_once_with(draft)
+
+    def test_ai_preview_stage_consumes_exact_draft_once_into_review(self):
+        draft = PreviewDraft.create(
+            original="selected error",
+            instruction="Explain the selected error.",
+            result="Local explanation",
+            provider_label="Local • qwen3-coder-local",
+            context_lenses=("Selected Text",),
+            target_window=654,
+            clock=lambda: 100.0,
+            id_factory=lambda: "preview-stage-1",
+        )
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.preview_gate = PreviewGate()
+        app.preview_gate.stage(draft)
+        app.text = Mock()
+        app.transcript_label_var = Mock()
+        app.root = Mock()
+        app._set_status = Mock()
+
+        app._stage_ai_preview(draft.transaction_id, draft.fingerprint)
+        app.text.delete.assert_called_once_with("1.0", "end")
+        app.text.insert.assert_called_once_with("1.0", draft.result)
+        self.assertEqual(app.last_text, draft.result)
+        self.assertIsNone(app.preview_gate.pending)
+
+        app.text.reset_mock()
+        app._stage_ai_preview(draft.transaction_id, draft.fingerprint)
+        app.text.insert.assert_not_called()
+        app._set_status.assert_called_with(
+            "AI preview changed or was already consumed",
+            "error",
+        )
+
+    def test_ai_preview_refuses_to_stage_unchanged_result(self):
+        draft = PreviewDraft.create(
+            original="value = 1\r\n",
+            instruction="Simplify selection.",
+            result="value = 1\n",
+            provider_label="Local • qwen3-coder-local",
+            context_lenses=("Selected Text",),
+            target_window=654,
+            clock=lambda: 100.0,
+            id_factory=lambda: "preview-unchanged-1",
+        )
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.preview_gate = PreviewGate()
+        app.preview_gate.stage(draft)
+        app.text = Mock()
+        app.transcript_label_var = Mock()
+        app.root = Mock()
+        app._set_status = Mock()
+
+        app._stage_ai_preview(draft.transaction_id, draft.fingerprint)
+
+        app.text.insert.assert_not_called()
+        self.assertIsNone(app.preview_gate.pending)
+        app._set_status.assert_called_once_with(
+            "Already good — local AI proposed no meaningful change",
+            "ready",
+        )
+
+    def test_ai_preview_replaces_exact_recaptured_selection_once(self):
+        self.assertTrue(hasattr(LocalVoiceApp, "_replace_ai_preview"))
+        draft = PreviewDraft.create(
+            original="old_name",
+            instruction="Rename selection.",
+            result="better_name",
+            provider_label="Local • qwen3-coder-local",
+            context_lenses=("Selected Text",),
+            target_window=654,
+            selection_identity="control-1",
+            clock=lambda: 100.0,
+            id_factory=lambda: "preview-replace-1",
+        )
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.preview_gate = PreviewGate()
+        app.preview_gate.stage(draft)
+        app._target_is_active = Mock(return_value=True)
+        app.selected_text_lens = Mock()
+        app.selected_text_lens.capture.return_value = ContextLensCapture(
+            lens_id="selected_text",
+            included=True,
+            content="old_name",
+            source="uia_text_pattern",
+            target_window=654,
+            captured_at=101.0,
+            original_characters=8,
+            control_identity="control-1",
+        )
+        app._set_status = Mock()
+
+        with patch("local_voice.type_unicode") as type_unicode_mock:
+            with patch("local_voice.time.time", return_value=101.0):
+                app._replace_ai_preview(draft.transaction_id, draft.fingerprint)
+            type_unicode_mock.assert_called_once_with("better_name", 654)
+
+        self.assertIsNone(app.preview_gate.pending)
+        self.assertEqual(app.last_inserted_payload, "better_name")
+        self.assertEqual(app.last_inserted_target, 654)
+        app._set_status.assert_called_once_with(
+            "Selection replaced from one-time approved preview",
+            "ready",
+        )
+
+        with patch("local_voice.type_unicode") as type_unicode_mock:
+            app._replace_ai_preview(draft.transaction_id, draft.fingerprint)
+            type_unicode_mock.assert_not_called()
+
+    def test_ai_preview_refuses_expired_selection_replacement(self):
+        draft = PreviewDraft.create(
+            original="old_name",
+            instruction="Rename selection.",
+            result="better_name",
+            provider_label="Local • qwen3-coder-local",
+            context_lenses=("Selected Text",),
+            target_window=654,
+            selection_identity="control-1",
+            clock=lambda: 100.0,
+            id_factory=lambda: "preview-expired-1",
+        )
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.preview_gate = PreviewGate()
+        app.preview_gate.stage(draft)
+        app._target_is_active = Mock(return_value=True)
+        app.selected_text_lens = Mock()
+        app.selected_text_lens.capture.return_value = ContextLensCapture(
+            lens_id="selected_text",
+            included=True,
+            content="old_name",
+            source="uia_text_pattern",
+            target_window=654,
+            captured_at=401.0,
+            original_characters=8,
+            control_identity="control-1",
+        )
+        app._set_status = Mock()
+
+        with patch("local_voice.time.time", return_value=401.0), patch(
+            "local_voice.type_unicode"
+        ) as type_unicode_mock:
+            app._replace_ai_preview(draft.transaction_id, draft.fingerprint)
+            type_unicode_mock.assert_not_called()
+
+        self.assertIsNone(app.preview_gate.pending)
+        app.selected_text_lens.capture.assert_not_called()
+        app._set_status.assert_called_once_with(
+            "Selection replacement approval expired — generate a new preview",
+            "error",
+        )
+
+    def test_escape_cancels_exact_active_local_ai_request_once(self):
+        self.assertTrue(hasattr(LocalVoiceApp, "_cancel_ai_request"))
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        signal = CancellationSignal()
+        app.ai_cancellation = signal
+        app._set_status = Mock()
+
+        self.assertEqual(app._cancel_ai_request(), "break")
+        self.assertTrue(signal.cancelled)
+        app._set_status.assert_called_once_with(
+            "Cancelling local AI request…",
+            "working",
+        )
+        self.assertIsNone(app._cancel_ai_request())
+
+    def test_explain_selection_records_timeout_without_staging_preview(self):
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.config = SimpleNamespace(
+            allow_auxiliary_models=True,
+            auxiliary_model_name="qwen3-coder-local",
+        )
+        app._target_is_active = lambda _target: True
+        app.selected_text_context = ContextLensCapture(
+            lens_id="selected_text",
+            included=True,
+            content="ValueError: invalid token",
+            source="uia_text_pattern",
+            target_window=654,
+            captured_at=123.0,
+            original_characters=25,
+        )
+        app.ai_provider = Mock()
+        app.ai_provider.complete.side_effect = ProviderTimeout(
+            "Local AI timed out after 30 seconds"
+        )
+        app.ai_cancellation = None
+        app.last_ai_request_timed_out = False
+        app.preview_gate = PreviewGate()
+        app.root = Mock()
+
+        self.assertFalse(
+            app._execute_voice_command(VoiceCommand("explain_selection"), 654)
+        )
+        self.assertTrue(app.last_ai_request_timed_out)
+        self.assertIsNone(app.preview_gate.pending)
+        app.root.after.assert_not_called()
+
+    def test_bubble_visual_config_loads_with_safe_choices_and_bounds(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "bubble_font_family": "Missing Font",
+                        "bubble_font_weight": "extra-heavy",
+                        "bubble_visual_style": "unknown",
+                        "bubble_text_color_mode": "invisible",
+                        "bubble_corner_radius": 100,
+                        "bubble_border_width": -7,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with patch("local_voice.CONFIG_PATH", path):
+                config = AppConfig.load()
+
+        self.assertEqual(config.bubble_font_family, "Segoe UI")
+        self.assertEqual(config.bubble_font_weight, "normal")
+        self.assertEqual(config.bubble_visual_style, "glitch_glass")
+        self.assertEqual(config.bubble_text_color_mode, "theme")
+        self.assertEqual(config.bubble_corner_radius, 32)
+        self.assertEqual(config.bubble_border_width, 0)
+
+    def test_bubble_visual_settings_round_trip_through_live_runtime(self):
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.config = AppConfig()
+        app.settings_registry = SettingsRegistry(built_in_settings())
+        app.performance_presets = PerformancePresetRegistry(
+            built_in_performance_presets()
+        )
+        app.model_box = SimpleNamespace(configure=lambda **_kwargs: None)
+        app.model_var = SimpleNamespace(set=lambda _value: None)
+        app.hotkey_var = SimpleNamespace(set=lambda _value: None)
+        app._change_model = lambda: None
+        app._change_hotkey = lambda: None
+        app._apply_theme = lambda: None
+        app._select_config_values = lambda: None
+        app.custom_vocabulary_var = SimpleNamespace(set=lambda _value: None)
+        app.custom_replacements_var = SimpleNamespace(set=lambda _value: None)
+        app.backend = SimpleNamespace(hotwords="")
+        app.overlay = SimpleNamespace(width=0, height=0)
+        app.streaming_bubble = unittest.mock.Mock()
+        app.recording = False
+        app.engine_ready = threading.Event()
+
+        values = app._advanced_setting_values()
+        values.update(
+            {
+                "recognition.device": "cuda:1",
+                "recognition.vram_reserve_mb": 2048,
+                "ui.bubble_font_family": "Cascadia Code",
+                "ui.bubble_font_weight": "bold",
+                "ui.bubble_visual_style": "neon_edge",
+                "ui.bubble_text_color_mode": "accent",
+                "ui.bubble_corner_radius": 28.0,
+                "ui.bubble_border_width": 3.0,
+            }
+        )
+
+        with patch.object(AppConfig, "save"):
+            app._save_advanced_settings(values)
+
+        self.assertEqual(app.config.bubble_font_family, "Cascadia Code")
+        self.assertEqual(app.config.gpu_device_choice, "cuda:1")
+        self.assertEqual(app.config.gpu_vram_reserve_mb, 2048)
+        self.assertEqual(app.config.bubble_font_weight, "bold")
+        self.assertEqual(app.config.bubble_visual_style, "neon_edge")
+        self.assertEqual(app.config.bubble_text_color_mode, "accent")
+        self.assertEqual(app.config.bubble_corner_radius, 28)
+        self.assertEqual(app.config.bubble_border_width, 3)
+        app.streaming_bubble.configure.assert_called_once_with(
+            width=420,
+            height=68,
+            font_size=10,
+            font_family="Cascadia Code",
+            font_weight="bold",
+            max_characters=120,
+            opacity=0.82,
+            visual_style="neon_edge",
+            text_color_mode="accent",
+            corner_radius=28,
+            border_width=3,
+        )
 
     def test_sendinput_structure_matches_native_windows_abi(self):
         expected_size = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
@@ -224,6 +874,129 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(event["target_window"], 41)
             self.assertEqual(event["text_chars"], 12)
             self.assertNotIn("text", event)
+
+    def test_engine_ready_diagnostics_record_vram_decision_without_content(self):
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app._pending_model_rollback = None
+        app.runtime_profile = RuntimeProfile(
+            "distil-large-v3.5",
+            "cuda",
+            "int8_float16",
+            1,
+            "High accuracy — test",
+            free_vram_mb=6600,
+            required_vram_mb=6144,
+            vram_reserve_mb=2048,
+        )
+        app.model_var = SimpleNamespace(set=lambda _value: None)
+        app.metrics_var = SimpleNamespace(set=lambda _value: None)
+        app.config = SimpleNamespace(hotkey="Ctrl + Alt + Space", show_overlay=False)
+        app._set_status = Mock()
+
+        with patch("local_voice.append_runtime_event") as append:
+            app._engine_ready_ui(
+                {"load_seconds": 0.5, "warm_seconds": 0.25},
+                "",
+            )
+
+        append.assert_called_once_with(
+            "engine_ready",
+            pid=os.getpid(),
+            model="distil-large-v3.5",
+            backend="faster-whisper",
+            device="cuda",
+            device_index=1,
+            free_vram_mb=6600,
+            required_vram_mb=6144,
+            vram_reserve_mb=2048,
+            used_fallback=False,
+        )
+
+    def test_gpu_quick_selection_persists_canonical_value_and_previews_next_start(self):
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.config = AppConfig(model_name="tiny.en", gpu_device_choice="automatic")
+        app.config.advanced_settings = {}
+        app.gpu_inventory = local_voice_module.parse_nvidia_smi_gpu_inventory(
+            "0, NVIDIA A, GPU-A, 8000, 1000, 7000, 0\n"
+            "2, NVIDIA B, GPU-B, 12000, 2000, 10000, 0\n"
+        )
+        app.gpu_display_to_value = {"CUDA 2 — NVIDIA B": "cuda:2"}
+        app.gpu_value_to_display = {
+            "automatic": "Automatic (best available)",
+            "cuda:2": "CUDA 2 — NVIDIA B",
+        }
+        app.gpu_device_var = SimpleNamespace(
+            get=lambda: "CUDA 2 — NVIDIA B",
+            set=Mock(),
+        )
+        app.gpu_runtime_var = SimpleNamespace(set=Mock())
+        app.recording = False
+        app.busy = False
+        app._set_status = Mock()
+
+        with patch.object(AppConfig, "save") as save:
+            app._change_gpu_device()
+
+        self.assertEqual(app.config.gpu_device_choice, "cuda:2")
+        self.assertEqual(app.config.advanced_settings["recognition.device"], "cuda:2")
+        save.assert_called_once_with()
+        app.gpu_runtime_var.set.assert_called_once()
+        self.assertIn("NEXT START", app.gpu_runtime_var.set.call_args.args[0])
+        app._set_status.assert_called_once()
+        self.assertIn("restart", app._set_status.call_args.args[0].lower())
+
+    def test_gpu_quick_selection_rejects_changes_while_busy(self):
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.config = AppConfig(gpu_device_choice="automatic")
+        app.gpu_display_to_value = {"CPU only": "cpu"}
+        app.gpu_value_to_display = {
+            "automatic": "Automatic (best available)",
+        }
+        app.gpu_device_var = SimpleNamespace(get=lambda: "CPU only", set=Mock())
+        app.recording = False
+        app.busy = True
+        app._set_status = Mock()
+
+        with patch.object(AppConfig, "save") as save:
+            app._change_gpu_device()
+
+        self.assertEqual(app.config.gpu_device_choice, "automatic")
+        app.gpu_device_var.set.assert_called_once_with("Automatic (best available)")
+        save.assert_not_called()
+        self.assertEqual(app._set_status.call_args.args[1], "error")
+
+    def test_engine_ready_diagnostics_marks_resolver_fallback_but_not_explicit_cpu(self):
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app._pending_model_rollback = None
+        app.model_var = SimpleNamespace(set=lambda _value: None)
+        app.metrics_var = SimpleNamespace(set=lambda _value: None)
+        app.gpu_runtime_var = SimpleNamespace(set=Mock())
+        app.gpu_inventory = ()
+        app.config = SimpleNamespace(hotkey="Ctrl + Alt + Space", show_overlay=False)
+        app._set_status = Mock()
+        fallback = RuntimeProfile(
+            "tiny.en",
+            "cpu",
+            "int8",
+            None,
+            "CPU fallback",
+            fallback_reason="No CUDA device is available",
+        )
+        explicit = RuntimeProfile("tiny.en", "cpu", "int8", None, "CPU selected")
+
+        with patch("local_voice.append_runtime_event") as append:
+            app.runtime_profile = fallback
+            app._engine_ready_ui(
+                {"load_seconds": 0.1, "warm_seconds": 0.1},
+                "",
+            )
+            self.assertTrue(append.call_args.kwargs["used_fallback"])
+            app.runtime_profile = explicit
+            app._engine_ready_ui(
+                {"load_seconds": 0.1, "warm_seconds": 0.1},
+                "",
+            )
+            self.assertFalse(append.call_args.kwargs["used_fallback"])
 
     def test_stable_partial_streams_into_original_active_chat_target(self):
         app = LocalVoiceApp.__new__(LocalVoiceApp)
@@ -409,6 +1182,7 @@ class CoreTests(unittest.TestCase):
 
     def test_hotkey_choices_resolve_to_windows_modifiers_and_virtual_keys(self):
         self.assertEqual(resolve_hotkey("Ctrl + Alt + Space"), (0x0003, 0x20))
+        self.assertEqual(resolve_hotkey("Ctrl + Shift + A"), (0x0006, 0x41))
         self.assertEqual(resolve_hotkey("F8"), (0, 0x77))
         self.assertEqual(resolve_hotkey("F12"), (0, 0x7B))
         with self.assertRaises(ValueError):
@@ -722,7 +1496,7 @@ class CoreTests(unittest.TestCase):
         )
         self.assertGreaterEqual(metrics["load_seconds"], 0.0)
 
-    def test_backend_warmup_consumes_first_inference(self):
+    def test_backend_preload_reaches_ready_without_synthetic_inference(self):
         calls = []
 
         class FakeModel:
@@ -734,10 +1508,23 @@ class CoreTests(unittest.TestCase):
         backend = WhisperBackend(model_factory=lambda *args, **kwargs: FakeModel())
         metrics = backend.preload_and_warm(profile)
 
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0].dtype, np.float32)
-        self.assertEqual(calls[0].size, 24_000)
+        self.assertEqual(calls, [])
         self.assertTrue(metrics["ready"])
+        self.assertEqual(metrics["warm_seconds"], 0.0)
+
+    def test_fast_core_defaults_to_nemotron_with_lean_core_streaming(self):
+        # Contract: Nemotron is the explicit default primary model; the
+        # lean_core preset still ships with progressive streaming enabled.
+        # The "tiny" whisper model is no longer the auto-selected default.
+        from drew_local_voice.models import NEMOTRON_MODEL_ID
+
+        specs = {spec.key: spec for spec in built_in_settings()}
+
+        self.assertEqual(AppConfig().model_name, NEMOTRON_MODEL_ID)
+        self.assertEqual(AppConfig().performance_preset, "lean_core")
+        self.assertEqual(specs["recognition.model"].default, NEMOTRON_MODEL_ID)
+        self.assertEqual(specs["performance.preset"].default, "lean_core")
+        self.assertTrue(specs["streaming.enabled"].default)
 
     def test_runtime_profile_uses_guarded_gpu_for_instant_mode(self):
         profile = choose_runtime_profile(free_vram_mb=4096, cuda_available=True)
@@ -745,6 +1532,279 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(profile.device_index, 0)
         self.assertEqual(profile.compute_type, "int8_float16")
         self.assertEqual(profile.model_name, "base.en")
+
+    def test_gpu_inventory_parses_devices_and_selects_only_safe_headroom(self):
+        parse_inventory = getattr(
+            local_voice_module, "parse_nvidia_smi_gpu_inventory", None
+        )
+        select_device = getattr(local_voice_module, "select_gpu_device", None)
+        self.assertIsNotNone(parse_inventory)
+        self.assertIsNotNone(select_device)
+        devices = parse_inventory(
+            "0, NVIDIA GeForce RTX 5060 Ti, GPU-A, 16311, 11795, 4516, 61\n"
+            "1, NVIDIA GeForce RTX 2070 SUPER, GPU-B, 8192, 7520, 672, 0\n"
+        )
+
+        self.assertEqual([device.index for device in devices], [0, 1])
+        self.assertEqual(devices[1].name, "NVIDIA GeForce RTX 2070 SUPER")
+        automatic, reason = select_device(
+            devices, "automatic", required_vram_mb=4096
+        )
+        blocked_2070, blocked_reason = select_device(
+            devices, "cuda:1", required_vram_mb=4096
+        )
+
+        self.assertEqual(automatic.index, 0)
+        self.assertIn("5060 Ti", reason)
+        self.assertIsNone(blocked_2070)
+        self.assertIn("672 MiB free", blocked_reason)
+        self.assertIn("4096 MiB required", blocked_reason)
+
+    def test_gpu_probes_hide_nvidia_smi_console_on_windows(self):
+        inventory_runner = Mock(
+            return_value=SimpleNamespace(
+                stdout="0, NVIDIA A, GPU-A, 8000, 1000, 7000, 0\n"
+            )
+        )
+        free_runner = Mock(return_value=SimpleNamespace(stdout="7000\n"))
+
+        local_voice_module.probe_gpu_inventory(runner=inventory_runner)
+        local_voice_module.probe_gpu_free_vram_mb(0, runner=free_runner)
+
+        expected = local_voice_module.subprocess.CREATE_NO_WINDOW
+        self.assertEqual(
+            inventory_runner.call_args.kwargs["creationflags"] & expected,
+            expected,
+        )
+        self.assertEqual(
+            free_runner.call_args.kwargs["creationflags"] & expected,
+            expected,
+        )
+
+    def test_gpu_setting_enumerates_every_detected_card_without_fixed_indices(self):
+        devices = local_voice_module.parse_nvidia_smi_gpu_inventory(
+            "0, NVIDIA A, GPU-A, 8000, 1000, 7000, 0\n"
+            "2, NVIDIA B, GPU-B, 12000, 2000, 10000, 0\n"
+            "7, NVIDIA C, GPU-C, 24000, 3000, 21000, 0\n"
+        )
+        registry = SettingsRegistry(built_in_settings())
+
+        choices = local_voice_module.configure_gpu_device_setting(
+            registry,
+            devices,
+        )
+
+        self.assertEqual(
+            choices,
+            ("automatic", "cuda:0", "cuda:2", "cuda:7", "cpu"),
+        )
+        spec = registry.get("recognition.device")
+        self.assertEqual(spec.choices, choices)
+        self.assertIn("CUDA 7: NVIDIA C", spec.guidance)
+
+        self.assertEqual(
+            local_voice_module.gpu_device_display_options(devices),
+            (
+                ("Automatic (best available)", "automatic"),
+                ("CUDA 0 — NVIDIA A", "cuda:0"),
+                ("CUDA 2 — NVIDIA B", "cuda:2"),
+                ("CUDA 7 — NVIDIA C", "cuda:7"),
+                ("CPU only", "cpu"),
+            ),
+        )
+
+    def test_runtime_device_status_names_active_card_and_honest_cpu_fallback(self):
+        devices = local_voice_module.parse_nvidia_smi_gpu_inventory(
+            "0, NVIDIA A, GPU-A, 8000, 1000, 7000, 0\n"
+            "2, NVIDIA B, GPU-B, 12000, 2000, 10000, 0\n"
+        )
+        active = RuntimeProfile(
+            "distil-large-v3.5",
+            "cuda",
+            "int8_float16",
+            2,
+            "High accuracy",
+            free_vram_mb=10000,
+            required_vram_mb=6144,
+            vram_reserve_mb=2048,
+        )
+        blocked = local_voice_module.choose_runtime_profile_from_inventory(
+            devices,
+            "cuda:0",
+            model_name="distil-large-v3.5",
+            vram_reserve_mb=4096,
+        )
+        explicit_cpu = local_voice_module.choose_runtime_profile_from_inventory(
+            devices,
+            "cpu",
+            model_name="distil-large-v3.5",
+        )
+
+        active_status = local_voice_module.runtime_profile_device_status(
+            active,
+            devices,
+        )
+        blocked_status = local_voice_module.runtime_profile_device_status(
+            blocked,
+            devices,
+        )
+        self.assertTrue(active_status.startswith("ACTIVE •"))
+        self.assertIn("NVIDIA B", active_status)
+        self.assertIn("CUDA 2", active_status)
+        self.assertIn("10000 MiB free / 6144 MiB required", active_status)
+        self.assertTrue(blocked.fallback_reason)
+        self.assertEqual(
+            (blocked.device, blocked.model_name),
+            ("blocked", "distil-large-v3.5"),
+        )
+        self.assertFalse(blocked.runnable)
+        self.assertTrue(blocked_status.startswith("BLOCKED •"))
+        self.assertIn("7000 MiB free", blocked_status)
+        self.assertIn("distil", blocked_status.lower())
+        self.assertEqual(explicit_cpu.fallback_reason, "")
+
+    def test_runtime_resolver_honors_explicit_cpu_and_reports_blocked_gpu(self):
+        resolve_profile = getattr(
+            local_voice_module, "choose_runtime_profile_from_inventory", None
+        )
+        self.assertIsNotNone(resolve_profile)
+        devices = local_voice_module.parse_nvidia_smi_gpu_inventory(
+            "0, NVIDIA GeForce RTX 5060 Ti, GPU-A, 16311, 11795, 4516, 61\n"
+            "1, NVIDIA GeForce RTX 2070 SUPER, GPU-B, 8192, 7520, 672, 0\n"
+        )
+
+        automatic = resolve_profile(
+            devices, "automatic", model_name="distil-large-v3.5"
+        )
+        explicit_cpu = resolve_profile(
+            devices, "cpu", model_name="distil-large-v3.5"
+        )
+        blocked = resolve_profile(
+            devices, "cuda:1", model_name="distil-large-v3.5"
+        )
+
+        self.assertEqual((automatic.device, automatic.device_index), ("cuda", 0))
+        self.assertEqual(
+            (explicit_cpu.device, explicit_cpu.model_name),
+            ("cpu", "distil-large-v3.5"),
+        )
+        self.assertEqual(blocked.device, "blocked")
+        self.assertEqual(blocked.model_name, "distil-large-v3.5")
+        self.assertFalse(blocked.runnable)
+        self.assertIn("672 MiB free", blocked.label)
+
+    def test_runtime_resolver_adds_configured_reserve_to_model_estimate(self):
+        devices = local_voice_module.parse_nvidia_smi_gpu_inventory(
+            "0, NVIDIA GeForce RTX 5060 Ti, GPU-A, 16311, 10311, 6000, 20\n"
+            "1, NVIDIA GeForce RTX 2070 SUPER, GPU-B, 8192, 1792, 6400, 0\n"
+        )
+
+        automatic = local_voice_module.choose_runtime_profile_from_inventory(
+            devices,
+            "automatic",
+            model_name="distil-large-v3.5",
+            vram_reserve_mb=2048,
+        )
+        blocked = local_voice_module.choose_runtime_profile_from_inventory(
+            devices,
+            "cuda:0",
+            model_name="distil-large-v3.5",
+            vram_reserve_mb=2048,
+        )
+
+        self.assertEqual(
+            (automatic.device, automatic.model_name),
+            ("cuda", "distil-large-v3.5"),
+        )
+        self.assertEqual(automatic.device_index, 0)
+        self.assertEqual(automatic.fallback_reason, "")
+        self.assertEqual(automatic.required_vram_mb, 5120)
+        self.assertEqual(automatic.free_vram_mb, 6000)
+        self.assertEqual(automatic.vram_reserve_mb, 2048)
+        self.assertIn("RTX 5060 Ti", automatic.label)
+        self.assertEqual(
+            (blocked.device, blocked.model_name),
+            ("cuda", "distil-large-v3.5"),
+        )
+        self.assertEqual(blocked.device_index, 0)
+        self.assertEqual(blocked.required_vram_mb, 5120)
+        self.assertEqual(blocked.free_vram_mb, 6000)
+
+    def test_runtime_resolver_quarantines_distil_on_rtx_2070_super(self):
+        devices = local_voice_module.parse_nvidia_smi_gpu_inventory(
+            "0, NVIDIA GeForce RTX 5060 Ti, GPU-A, 16311, 13000, 3311, 20\n"
+            "1, NVIDIA GeForce RTX 2070 SUPER, GPU-B, 8192, 500, 7692, 0\n"
+        )
+
+        explicit = local_voice_module.choose_runtime_profile_from_inventory(
+            devices,
+            "cuda:1",
+            model_name="distil-large-v3.5",
+        )
+        automatic = local_voice_module.choose_runtime_profile_from_inventory(
+            devices,
+            "automatic",
+            model_name="distil-large-v3.5",
+        )
+        safe_small_model = local_voice_module.choose_runtime_profile_from_inventory(
+            devices,
+            "cuda:1",
+            model_name="tiny.en",
+        )
+
+        self.assertEqual(
+            (explicit.device, explicit.model_name),
+            ("blocked", "distil-large-v3.5"),
+        )
+        self.assertIsNone(explicit.device_index)
+        self.assertFalse(explicit.runnable)
+        self.assertTrue(explicit.fallback_reason)
+        self.assertEqual(
+            (automatic.device, automatic.model_name),
+            ("cuda", "distil-large-v3.5"),
+        )
+        self.assertEqual(automatic.device_index, 0)
+        self.assertEqual(automatic.fallback_reason, "")
+        self.assertEqual(
+            (safe_small_model.device, safe_small_model.device_index),
+            ("cuda", 1),
+        )
+
+    def test_runtime_resolver_uses_safe_alternate_gpu_for_automatic_distil(self):
+        devices = local_voice_module.parse_nvidia_smi_gpu_inventory(
+            "0, NVIDIA GeForce RTX 5060 Ti, GPU-A, 16311, 9000, 7311, 20\n"
+            "1, NVIDIA GeForce RTX 2070 SUPER, GPU-B, 8192, 500, 7692, 0\n"
+        )
+
+        automatic = local_voice_module.choose_runtime_profile_from_inventory(
+            devices,
+            "automatic",
+            model_name="distil-large-v3.5",
+        )
+
+        self.assertEqual(
+            (automatic.device, automatic.device_index),
+            ("cuda", 0),
+        )
+
+    def test_runtime_resolver_keeps_distil_on_gpu_with_corrected_footprint(self):
+        devices = local_voice_module.parse_nvidia_smi_gpu_inventory(
+            "0, NVIDIA GeForce RTX 5060 Ti, GPU-0, 16311, 11611, 4700, 29\n"
+            "1, NVIDIA GeForce RTX 2070 SUPER, GPU-1, 8192, 7722, 470, 0\n"
+        )
+
+        profile = local_voice_module.choose_runtime_profile_from_inventory(
+            devices=devices,
+            requested_device="automatic",
+            model_name="distil-large-v3.5",
+            minimum_free_vram_mb=2048,
+            vram_reserve_mb=1024,
+        )
+
+        self.assertEqual(profile.device, "cuda")
+        self.assertEqual(profile.device_index, 0)
+        self.assertEqual(profile.model_name, "distil-large-v3.5")
+        self.assertEqual(profile.fallback_reason, "")
 
     def test_runtime_profile_uses_selected_distil_model_with_larger_guard(self):
         profile = choose_runtime_profile(
@@ -758,12 +1818,92 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(profile.model_name, "distil-large-v3.5")
 
         fallback = choose_runtime_profile(
-            free_vram_mb=3500,
+            free_vram_mb=2500,
             cuda_available=True,
             model_name="distil-large-v3.5",
         )
-        self.assertEqual(fallback.device, "cpu")
-        self.assertEqual(fallback.model_name, "tiny.en")
+        self.assertEqual(fallback.device, "blocked")
+        self.assertEqual(fallback.model_name, "distil-large-v3.5")
+        self.assertFalse(fallback.runnable)
+        self.assertTrue(fallback.fallback_reason)
+
+    def test_runtime_profile_names_and_uses_an_explicit_cuda_device(self):
+        profile = choose_runtime_profile(
+            free_vram_mb=6000,
+            cuda_available=True,
+            model_name="distil-large-v3.5",
+            device_index=1,
+            device_name="NVIDIA GeForce RTX 2070 SUPER",
+        )
+
+        self.assertEqual(profile.device, "cuda")
+        self.assertEqual(profile.device_index, 1)
+        self.assertIn("RTX 2070 SUPER", profile.label)
+        self.assertIn("CUDA 1", profile.label)
+
+    def test_app_runtime_profile_reprobes_the_configured_gpu(self):
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.config = AppConfig(
+            gpu_device_choice="cuda:1",
+            gpu_vram_reserve_mb=2048,
+        )
+        devices = local_voice_module.parse_nvidia_smi_gpu_inventory(
+            "0, NVIDIA GeForce RTX 5060 Ti, GPU-A, 16311, 11795, 4516, 61\n"
+            "1, NVIDIA GeForce RTX 3070, GPU-B, 8192, 1592, 6600, 0\n"
+        )
+
+        with patch("local_voice.probe_gpu_inventory", return_value=devices) as probe:
+            profile = app._runtime_profile_for_model("distil-large-v3.5")
+
+        probe.assert_called_once_with()
+        self.assertEqual((profile.device, profile.device_index), ("cuda", 1))
+        self.assertEqual(profile.required_vram_mb, 5120)
+        self.assertEqual(profile.vram_reserve_mb, 2048)
+        self.assertIn("RTX 3070", profile.label)
+
+    def test_start_recording_rejects_input_until_engine_is_ready(self):
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.engine_ready = threading.Event()
+        app.config = SimpleNamespace(show_overlay=True)
+        app.overlay = Mock()
+        app.hold_shortcut = Mock()
+        app.hold_latched = True
+        app._pipeline = Mock()
+        app._set_status = Mock()
+
+        with patch("local_voice.append_runtime_event") as runtime_event:
+            app.start_recording(True)
+
+        app._pipeline.assert_not_called()
+        app.hold_shortcut.reset_session.assert_called_once_with()
+        self.assertFalse(app.hold_latched)
+        app._set_status.assert_called_once()
+        self.assertIn("warming", app._set_status.call_args.args[0].lower())
+        app.overlay.update_partial.assert_called_once_with("", state="WARMING")
+        runtime_event.assert_called_once_with(
+            "recording_rejected",
+            pid=os.getpid(),
+            reason="engine_warming",
+        )
+
+    def test_worker_ui_callbacks_are_drained_only_by_the_tk_poller(self):
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.closing = threading.Event()
+        app.ui_callbacks = local_voice_module.queue.SimpleQueue()
+        app.ui_callback_poll_job = None
+        app.root = Mock()
+        app.root.after.return_value = "poll-2"
+        callback = Mock()
+
+        self.assertTrue(app._post_to_ui(callback))
+        app.root.after.assert_not_called()
+        callback.assert_not_called()
+
+        app._drain_ui_callbacks()
+
+        callback.assert_called_once_with()
+        app.root.after.assert_called_once_with(15, app._drain_ui_callbacks)
+        self.assertEqual(app.ui_callback_poll_job, "poll-2")
 
     def test_runtime_profile_accepts_a_valid_custom_model_identifier(self):
         profile = choose_runtime_profile(
@@ -808,13 +1948,13 @@ class CoreTests(unittest.TestCase):
         self.assertIn("Drew", calls[0]["initial_prompt"])
 
     def test_runtime_profile_falls_back_when_gpu_guard_fails(self):
-        for free_vram_mb, cuda_available in ((1024, True), (8192, False)):
+        for free_vram_mb, cuda_available in ((511, True), (8192, False)):
             with self.subTest(free_vram_mb=free_vram_mb, cuda_available=cuda_available):
                 profile = choose_runtime_profile(free_vram_mb, cuda_available)
-                self.assertEqual(profile.device, "cpu")
+                self.assertEqual(profile.device, "blocked")
                 self.assertIsNone(profile.device_index)
-                self.assertEqual(profile.compute_type, "int8")
-                self.assertEqual(profile.model_name, "tiny.en")
+                self.assertFalse(profile.runnable)
+                self.assertTrue(profile.fallback_reason)
 
     def test_quiet_short_tail_can_reuse_latest_partial(self):
         samples = np.zeros(16_000, dtype=np.float32)

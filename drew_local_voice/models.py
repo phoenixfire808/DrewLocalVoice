@@ -4,7 +4,13 @@ import re
 from pathlib import Path
 from typing import Iterable
 
+NEMOTRON_MODEL_ID = "nemotron-3.5-asr-streaming-0.6b"
+NEMOTRON_MODEL_LABEL = "Nemotron 3.5 ASR Streaming 0.6B"
+NEMOTRON_SOURCE_FILENAME = "nemotron-3.5-asr-streaming-0.6b .safetensors"
+DEFAULT_PRIMARY_MODEL = NEMOTRON_MODEL_ID
+
 BUILT_IN_MODELS = (
+    NEMOTRON_MODEL_ID,
     "tiny.en",
     "base.en",
     "small.en",
@@ -54,15 +60,55 @@ def configured_model_choices(
     return tuple(result)
 
 
+def model_backend(model_identifier: str) -> str:
+    """Return the only backend allowed to interpret this explicit model ID."""
+    identifier = validate_model_identifier(model_identifier)
+    normalized = identifier.replace("\\", "/")
+    name = normalized.rsplit("/", 1)[-1].casefold()
+    parent = normalized.rsplit("/", 1)[0].casefold() if "/" in normalized else ""
+    if (
+        identifier.casefold() == NEMOTRON_MODEL_ID
+        or name == NEMOTRON_MODEL_ID
+        or name == NEMOTRON_SOURCE_FILENAME.casefold()
+        or (
+            name == "model.safetensors"
+            and NEMOTRON_MODEL_ID in parent
+        )
+    ):
+        return "transformers-rnnt"
+    return "faster-whisper"
+
+
+def model_display_name(model_identifier: str) -> str:
+    identifier = validate_model_identifier(model_identifier)
+    if model_backend(identifier) == "transformers-rnnt":
+        return NEMOTRON_MODEL_LABEL
+    return identifier
+
+
 def estimated_model_vram_mb(model_identifier: str) -> int:
-    identifier = validate_model_identifier(model_identifier).casefold()
+    identifier = validate_model_identifier(model_identifier)
+    if model_backend(identifier) == "transformers-rnnt":
+        # 638M FP32 checkpoint is cast to FP16 on CUDA. This budget includes
+        # weights plus a conservative single-stream activation/runtime margin.
+        return 2304
+    identifier = identifier.casefold()
     name = Path(identifier).name
-    if "large" in name or "distil" in name:
+    if "distil" in name:
+        return 3072
+    if "large" in name:
         return 4096
     if "medium" in name:
         return 3072
     if "small" in name:
-        return 2560
-    if "base" in name or "tiny" in name:
         return 2048
+    if "base" in name:
+        return 1024
+    if "tiny" in name:
+        return 512
     return 4096
+
+
+# Default idle unload (minutes) for Hermes / multi-agent VRAM coexistence.
+# Wired via AppConfig.idle_unload_minutes and advanced key model.idle_unload_minutes.
+DEFAULT_IDLE_UNLOAD_MINUTES = 10.0

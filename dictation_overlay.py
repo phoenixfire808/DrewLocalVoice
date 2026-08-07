@@ -4,6 +4,7 @@ import ctypes
 import os
 import tkinter as tk
 from ctypes import wintypes
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 from drew_local_voice.theme import ThemePalette, build_palette
@@ -138,7 +139,7 @@ def clamp_overlay_size(
     height: int,
     *,
     minimum_width: int = 260,
-    minimum_height: int = 56,
+    minimum_height: int = 92,
     maximum_width: int = 720,
     maximum_height: int = 240,
 ) -> tuple[int, int]:
@@ -168,6 +169,84 @@ def compact_overlay_text(text: str, max_chars: int = 26) -> str:
     if len(value) <= limit:
         return value
     return "…" + value[-(limit - 1) :] if limit > 1 else "…"
+
+
+BUBBLE_FONT_FAMILIES = (
+    "Segoe UI",
+    "Cascadia Code",
+    "Consolas",
+    "Bahnschrift",
+    "Arial",
+)
+BUBBLE_FONT_WEIGHTS = ("normal", "semibold", "bold")
+BUBBLE_VISUAL_STYLES = ("minimal", "glitch_glass", "neon_edge", "high_contrast")
+BUBBLE_TEXT_COLOR_MODES = ("theme", "accent", "bright")
+
+
+@dataclass(frozen=True)
+class BubbleVisualStyle:
+    background: str
+    border: str
+    text: str
+    state: str
+    border_width: int
+
+
+def bubble_font_spec(family: str, size: int, weight: str = "normal") -> tuple:
+    selected_family = str(family or "").strip()
+    if selected_family not in BUBBLE_FONT_FAMILIES:
+        selected_family = "Segoe UI"
+    selected_weight = str(weight or "").strip().casefold()
+    if selected_weight not in BUBBLE_FONT_WEIGHTS:
+        selected_weight = "normal"
+    selected_size = min(max(int(size), 6), 48)
+    if selected_weight == "semibold":
+        if selected_family == "Segoe UI":
+            return ("Segoe UI Semibold", selected_size)
+        return (selected_family, selected_size, "bold")
+    if selected_weight == "bold":
+        return (selected_family, selected_size, "bold")
+    return (selected_family, selected_size)
+
+
+def resolve_bubble_visual_style(
+    palette: ThemePalette,
+    visual_style: str,
+    text_color_mode: str,
+    *,
+    border_width: int = 1,
+) -> BubbleVisualStyle:
+    style = str(visual_style or "").strip().casefold()
+    if style not in BUBBLE_VISUAL_STYLES:
+        style = "glitch_glass"
+    color_mode = str(text_color_mode or "").strip().casefold()
+    if color_mode not in BUBBLE_TEXT_COLOR_MODES:
+        color_mode = "theme"
+    width = min(max(int(border_width), 0), 4)
+    text = {
+        "theme": palette.text,
+        "accent": palette.accent_soft,
+        "bright": "#FFFFFF" if palette.mode == "dark" else "#000000",
+    }[color_mode]
+    if style == "minimal":
+        return BubbleVisualStyle(
+            palette.surface, palette.border, text, palette.muted, min(width, 1)
+        )
+    if style == "neon_edge":
+        return BubbleVisualStyle(
+            "#080B12" if palette.mode == "dark" else palette.surface,
+            palette.accent,
+            text,
+            palette.accent,
+            max(2, width),
+        )
+    if style == "high_contrast":
+        return BubbleVisualStyle(
+            "#000000", "#FFFFFF", "#FFFFFF", palette.accent_soft, max(2, width)
+        )
+    return BubbleVisualStyle(
+        palette.bubble, palette.accent, text, palette.accent_soft, width
+    )
 
 
 def show_window_no_activate(
@@ -224,8 +303,10 @@ class _MonitorInfo(ctypes.Structure):
 
 class DictationOverlay:
     WIDTH = 300
-    HEIGHT = 64
+    HEIGHT = 92
     OPACITY = 0.97
+    BRAND_NAME = "GLITCH FACTOR"
+    BRAND_SUBTITLE = "GLITCHSCRIBE // PRIVATE AI"
 
     def __init__(
         self,
@@ -268,8 +349,49 @@ class DictationOverlay:
             padx=10,
             pady=7,
             cursor="fleur",
+            width=self.width,
+            height=self.height,
         )
         self.shell.pack(fill="both", expand=True)
+        self.shell.pack_propagate(False)
+
+        self.brand = tk.Frame(
+            self.shell,
+            bg=self.palette.surface_alt,
+            cursor="fleur",
+            padx=6,
+            pady=3,
+        )
+        self.brand.pack(fill="x", pady=(0, 6))
+        self.brand_badge = tk.Label(
+            self.brand,
+            text="GF",
+            bg=self.palette.accent,
+            fg=self.palette.on_accent,
+            font=("Segoe UI Black", 8),
+            padx=5,
+            pady=0,
+            cursor="fleur",
+        )
+        self.brand_badge.pack(side="left", padx=(0, 7))
+        self.brand_title = tk.Label(
+            self.brand,
+            text=self.BRAND_NAME,
+            bg=self.palette.surface_alt,
+            fg=self.palette.text,
+            font=("Segoe UI Semibold", 9),
+            cursor="fleur",
+        )
+        self.brand_title.pack(side="left")
+        self.brand_subtitle = tk.Label(
+            self.brand,
+            text=self.BRAND_SUBTITLE,
+            bg=self.palette.surface_alt,
+            fg=self.palette.accent_soft,
+            font=("Segoe UI", 7),
+            cursor="fleur",
+        )
+        self.brand_subtitle.pack(side="right")
 
         self.top = tk.Frame(self.shell, bg=self.palette.surface, cursor="fleur")
         self.top.pack(fill="x")
@@ -278,7 +400,7 @@ class DictationOverlay:
             text="●",
             bg=self.palette.surface,
             fg=self.palette.success,
-            font=("Segoe UI", 10),
+            font=("Segoe UI", 11),
             cursor="fleur",
         )
         self.status_dot.pack(side="left", padx=(0, 6))
@@ -288,7 +410,7 @@ class DictationOverlay:
             textvariable=self.state_var,
             bg=self.palette.surface,
             fg=self.palette.accent_soft,
-            font=("Segoe UI Semibold", 9),
+            font=("Segoe UI Semibold", 10),
             cursor="fleur",
         )
         self.state_label.pack(side="left")
@@ -310,7 +432,7 @@ class DictationOverlay:
             textvariable=self.text_var,
             bg=self.palette.surface,
             fg=self.palette.text,
-            font=("Segoe UI", 9),
+            font=("Segoe UI", 10),
             anchor="e",
             cursor="fleur",
         )
@@ -348,6 +470,10 @@ class DictationOverlay:
         self._apply_no_activate_style()
         for drag_handle in (
             self.shell,
+            self.brand,
+            self.brand_badge,
+            self.brand_title,
+            self.brand_subtitle,
             self.top,
             self.status_dot,
             self.state_label,
@@ -389,6 +515,13 @@ class DictationOverlay:
         self.shell.configure(
             bg=palette.surface,
             highlightbackground=palette.accent,
+        )
+        self.brand.configure(bg=palette.surface_alt)
+        self.brand_badge.configure(bg=palette.accent, fg=palette.on_accent)
+        self.brand_title.configure(bg=palette.surface_alt, fg=palette.text)
+        self.brand_subtitle.configure(
+            bg=palette.surface_alt,
+            fg=palette.accent_soft,
         )
         self.top.configure(bg=palette.surface)
         self.bottom.configure(bg=palette.surface)
@@ -472,6 +605,7 @@ class DictationOverlay:
             int(event.y_root),
         )
         self.width, self.height = width, height
+        self.shell.configure(width=width, height=height)
         x, y = int(self.window.winfo_x()), int(self.window.winfo_y())
         self.window.geometry(f"{width}x{height}+{max(0, x)}+{max(0, y)}")
         if os.name == "nt":
@@ -633,6 +767,8 @@ class StreamingBubble:
 
     WIDTH = 420
     HEIGHT = 68
+    FONT_SIZE = 10
+    MAX_CHARACTERS = 120
     OPACITY = 0.82
     TRANSPARENT_KEY = "#010203"
 
@@ -641,14 +777,41 @@ class StreamingBubble:
         root: tk.Tk,
         *,
         width: int = WIDTH,
+        height: int = HEIGHT,
+        font_size: int = FONT_SIZE,
+        font_family: str = "Segoe UI",
+        font_weight: str = "normal",
+        max_characters: int = MAX_CHARACTERS,
         opacity: float = OPACITY,
+        visual_style: str = "glitch_glass",
+        text_color_mode: str = "theme",
+        corner_radius: int = 20,
+        border_width: int = 1,
         palette: Optional[ThemePalette] = None,
         on_offset_changed: Optional[Callable[[int, int], None]] = None,
     ) -> None:
         self.root = root
         self.width = min(max(int(width), 280), 900)
-        self.height = self.HEIGHT
+        self.height = min(max(int(height), 56), 300)
+        self.font_size = min(max(int(font_size), 8), 28)
+        self.font_family = (
+            font_family if font_family in BUBBLE_FONT_FAMILIES else "Segoe UI"
+        )
+        self.font_weight = (
+            font_weight if font_weight in BUBBLE_FONT_WEIGHTS else "normal"
+        )
+        self.max_characters = min(max(int(max_characters), 40), 1000)
         self.opacity = min(max(float(opacity), 0.35), 0.98)
+        self.visual_style = (
+            visual_style if visual_style in BUBBLE_VISUAL_STYLES else "glitch_glass"
+        )
+        self.text_color_mode = (
+            text_color_mode
+            if text_color_mode in BUBBLE_TEXT_COLOR_MODES
+            else "theme"
+        )
+        self.corner_radius = min(max(int(corner_radius), 4), 32)
+        self.border_width = min(max(int(border_width), 0), 4)
         self.palette = palette or build_palette("dark", "violet")
         self.on_offset_changed = on_offset_changed
         self.position: Optional[tuple[int, int]] = None
@@ -679,7 +842,11 @@ class StreamingBubble:
         )
         self.canvas.pack(fill="both", expand=True)
         self._shape = self.canvas.create_polygon(
-            self._rounded_points(self.width, self.height, 20),
+            self._rounded_points(
+                self.width,
+                self.height,
+                min(self.corner_radius, self.width // 2, self.height // 2),
+            ),
             smooth=True,
             splinesteps=18,
             fill=self.palette.bubble,
@@ -692,16 +859,20 @@ class StreamingBubble:
             anchor="w",
             text="LISTENING",
             fill=self.palette.accent_soft,
-            font=("Segoe UI Semibold", 8),
+            font=bubble_font_spec(self.font_family, 8, "semibold"),
         )
         self._preview_text = self.canvas.create_text(
             18,
-            43,
-            anchor="w",
+            31,
+            anchor="nw",
             text="",
             width=max(80, self.width - 36),
             fill=self.palette.text,
-            font=("Segoe UI", 10),
+            font=bubble_font_spec(
+                self.font_family,
+                self.font_size,
+                self.font_weight,
+            ),
         )
         self.apply_palette(self.palette)
         self.canvas.configure(cursor="fleur")
@@ -790,9 +961,21 @@ class StreamingBubble:
                 *work_area, self.width, self.height
             )
         self.canvas.itemconfigure(self._state_text, text="LISTENING")
-        self.canvas.itemconfigure(self._preview_text, text="")
-        self._visible = False
-        self.window.withdraw()
+        self.canvas.itemconfigure(self._preview_text, text="Listening…")
+        x, y = self.position
+        geometry_x = x if x >= 0 else 0
+        geometry_y = y if y >= 0 else 0
+        self.window.geometry(
+            f"{self.width}x{self.height}+{geometry_x}+{geometry_y}"
+        )
+        self._apply_no_activate_style()
+        if os.name == "nt":
+            show_window_no_activate(
+                self._native_hwnd(), x, y, self.width, self.height
+            )
+        else:
+            self.window.deiconify()
+        self._visible = True
 
     def _drag_start(self, event) -> None:
         if self.position is None:
@@ -843,18 +1026,73 @@ class StreamingBubble:
             )
             self.on_offset_changed(offset_x, offset_y)
 
-    def configure(self, *, width: int, opacity: float) -> None:
+    def configure(
+        self,
+        *,
+        width: int,
+        height: int,
+        font_size: int,
+        max_characters: int,
+        opacity: float,
+        font_family: Optional[str] = None,
+        font_weight: Optional[str] = None,
+        visual_style: Optional[str] = None,
+        text_color_mode: Optional[str] = None,
+        corner_radius: Optional[int] = None,
+        border_width: Optional[int] = None,
+    ) -> None:
         self.width = min(max(int(width), 280), 900)
+        self.height = min(max(int(height), 56), 300)
+        self.font_size = min(max(int(font_size), 8), 28)
+        self.max_characters = min(max(int(max_characters), 40), 1000)
         self.opacity = min(max(float(opacity), 0.35), 0.98)
+        if font_family is not None:
+            self.font_family = (
+                font_family if font_family in BUBBLE_FONT_FAMILIES else "Segoe UI"
+            )
+        if font_weight is not None:
+            self.font_weight = (
+                font_weight if font_weight in BUBBLE_FONT_WEIGHTS else "normal"
+            )
+        if visual_style is not None:
+            self.visual_style = (
+                visual_style
+                if visual_style in BUBBLE_VISUAL_STYLES
+                else "glitch_glass"
+            )
+        if text_color_mode is not None:
+            self.text_color_mode = (
+                text_color_mode
+                if text_color_mode in BUBBLE_TEXT_COLOR_MODES
+                else "theme"
+            )
+        if corner_radius is not None:
+            self.corner_radius = min(max(int(corner_radius), 4), 32)
+        if border_width is not None:
+            self.border_width = min(max(int(border_width), 0), 4)
         self.canvas.configure(width=self.width, height=self.height)
         self.canvas.coords(
             self._shape,
-            *self._rounded_points(self.width, self.height, 20),
+            *self._rounded_points(
+                self.width,
+                self.height,
+                min(self.corner_radius, self.width // 2, self.height // 2),
+            ),
+        )
+        self.canvas.itemconfigure(
+            self._state_text,
+            font=bubble_font_spec(self.font_family, 8, "semibold"),
         )
         self.canvas.itemconfigure(
             self._preview_text,
             width=max(80, self.width - 36),
+            font=bubble_font_spec(
+                self.font_family,
+                self.font_size,
+                self.font_weight,
+            ),
         )
+        self._apply_visual_style()
         try:
             self.window.attributes("-alpha", self.opacity)
         except tk.TclError:
@@ -862,22 +1100,42 @@ class StreamingBubble:
 
     def apply_palette(self, palette: ThemePalette) -> None:
         self.palette = palette
+        self._apply_visual_style()
+
+    def _apply_visual_style(self) -> None:
+        style = resolve_bubble_visual_style(
+            self.palette,
+            self.visual_style,
+            self.text_color_mode,
+            border_width=self.border_width,
+        )
         self.canvas.itemconfigure(
             self._shape,
-            fill=palette.bubble,
-            outline=palette.accent,
+            fill=style.background,
+            outline=style.border,
+            width=style.border_width,
         )
-        self.canvas.itemconfigure(self._state_text, fill=palette.accent_soft)
-        self.canvas.itemconfigure(self._preview_text, fill=palette.text)
+        self.canvas.itemconfigure(self._state_text, fill=style.state)
+        self.canvas.itemconfigure(self._preview_text, fill=style.text)
 
     def update(self, text: str, state: str = "LISTENING") -> None:
-        if not text.strip() or self.position is None:
+        if self.position is None:
             return
-        self.canvas.itemconfigure(self._state_text, text=state)
-        self.canvas.itemconfigure(
-            self._preview_text,
-            text=compact_overlay_text(text, max_chars=120),
+        preview = compact_overlay_text(
+            text,
+            max_chars=getattr(self, "max_characters", self.MAX_CHARACTERS),
         )
+        if not str(text or "").strip():
+            preview = "Listening…"
+        # Always push canvas text so rapid partials never stick on a stale frame.
+        self.canvas.itemconfigure(self._state_text, text=state)
+        self.canvas.itemconfigure(self._preview_text, text=preview)
+        update_idletasks = getattr(self.canvas, "update_idletasks", None)
+        if callable(update_idletasks):
+            try:
+                update_idletasks()
+            except tk.TclError:
+                pass
         if not self._visible:
             x, y = self.position
             geometry_x = x if x >= 0 else 0

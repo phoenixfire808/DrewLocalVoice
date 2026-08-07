@@ -10,13 +10,20 @@ from .models import (
 from .plugins import ExtensionRegistry, PluginManager
 from .performance import PerformancePreset, PerformancePresetRegistry
 from .profiles import DictationProfile, ProfileRegistry
-from .settings import SettingKind, SettingSpec, SettingsRegistry
+from .settings import (
+    EffectRecipe,
+    SettingKind,
+    SettingSpec,
+    SettingsRegistry,
+    built_in_effect_recipes,
+)
 
 __all__ = [
     "CommandDefinition",
     "CommandRegistry",
     "BUILT_IN_MODELS",
     "DictationProfile",
+    "EffectRecipe",
     "ExtensionRegistry",
     "PluginManager",
     "PerformancePreset",
@@ -25,6 +32,7 @@ __all__ = [
     "SettingKind",
     "SettingSpec",
     "SettingsRegistry",
+    "built_in_effect_recipes",
     "configured_model_choices",
     "estimated_model_vram_mb",
     "validate_model_identifier",

@@ -87,6 +87,15 @@ _SIMPLE_COMMANDS = {
     "correct that": VoiceCommand("correct_that"),
     "spell that": VoiceCommand("spell_that"),
     "spell out": VoiceCommand("spell_out"),
+    "capture selection": VoiceCommand("capture_selection"),
+    "explain selection": VoiceCommand("explain_selection"),
+}
+_IDENTIFIER_COMMANDS = {
+    "snake case ": "snake",
+    "camel case ": "camel",
+    "pascal case ": "pascal",
+    "kebab case ": "kebab",
+    "constant case ": "constant",
 }
 
 
@@ -95,7 +104,45 @@ def _normalized_command(text: str) -> str:
     return value.rstrip(".,!?;:")
 
 
+def _render_identifier(text: str, style: str) -> str:
+    words = re.findall(r"[a-z0-9]+", str(text).casefold())
+    if not words:
+        return ""
+    if style == "snake":
+        return "_".join(words)
+    if style == "kebab":
+        return "-".join(words)
+    if style == "constant":
+        return "_".join(words).upper()
+    titled = [word[:1].upper() + word[1:] for word in words]
+    if style == "pascal":
+        return "".join(titled)
+    if style == "camel":
+        return words[0] + "".join(titled[1:])
+    return ""
+
+
 def parse_voice_command(text: str) -> Optional[VoiceCommand]:
+    compact = re.sub(r"\s+", " ", str(text).strip())
+    compact_folded = compact.casefold()
+    for prefix, kind in (
+        ("literal translate selection to ", "translate_selection_literal"),
+        ("translate selection to ", "translate_selection_natural"),
+    ):
+        if compact_folded.startswith(prefix) and len(compact) > len(prefix):
+            language = compact[len(prefix) :].strip().rstrip(".,!?;:")
+            if 0 < len(language) <= 80:
+                return VoiceCommand(kind, language)
+    for prefix, kind in (
+        ("edit selection ", "edit_selection"),
+        ("compile prompt ", "compile_prompt"),
+        ("snippet ", "snippet"),
+    ):
+        if compact_folded.startswith(prefix) and len(compact) > len(prefix):
+            payload = compact[len(prefix) :]
+            if kind != "edit_selection" or len(payload) <= 2_000:
+                return VoiceCommand(kind, payload)
+
     normalized = _normalized_command(text)
     if normalized in _STOP_COMMANDS:
         return VoiceCommand("stop")
@@ -109,6 +156,12 @@ def parse_voice_command(text: str) -> Optional[VoiceCommand]:
         return VoiceCommand("key", _KEY_COMMANDS[normalized])
     if normalized in _SIMPLE_COMMANDS:
         return _SIMPLE_COMMANDS[normalized]
+
+    for prefix, style in _IDENTIFIER_COMMANDS.items():
+        if normalized.startswith(prefix) and len(normalized) > len(prefix):
+            identifier = _render_identifier(normalized[len(prefix) :], style)
+            if identifier:
+                return VoiceCommand("insert", identifier)
 
     for prefix in ("type ", "dictate "):
         if normalized.startswith(prefix) and len(normalized) > len(prefix):
@@ -234,6 +287,53 @@ def parse_custom_replacements(specification: str) -> dict[str, str]:
         if phrase:
             replacements[phrase] = replacement.strip()
     return replacements
+
+
+def serialize_custom_replacements(replacements: Mapping[str, str]) -> str:
+    """Serialize local correction mappings in the existing one-per-line format."""
+    return "\n".join(
+        f"{phrase}={replacement}"
+        for phrase, replacement in replacements.items()
+        if str(phrase).strip()
+    )
+
+
+def _validated_custom_replacement(heard: str, intended: str) -> tuple[str, str]:
+    phrase = re.sub(r"\s+", " ", str(heard or "").strip().lower())
+    replacement = str(intended or "").strip()
+    if not phrase:
+        raise ValueError("Enter what GlitchScribe heard.")
+    if not replacement:
+        raise ValueError("Enter what GlitchScribe should write instead.")
+    if any(delimiter in phrase for delimiter in ("=", ";", "\n", "\r")):
+        raise ValueError("The misunderstood phrase cannot contain =, ;, or a line break.")
+    if any(delimiter in replacement for delimiter in (";", "\n", "\r")):
+        raise ValueError("The intended text cannot contain ; or a line break.")
+    if len(phrase) > 200 or len(replacement) > 500:
+        raise ValueError(
+            "Keep corrections under 200 heard characters and 500 intended characters."
+        )
+    return phrase, replacement
+
+
+def upsert_custom_replacement(
+    specification: str,
+    heard: str,
+    intended: str,
+) -> str:
+    """Add or update one persistent wrong-to-intended local correction."""
+    phrase, replacement = _validated_custom_replacement(heard, intended)
+    replacements = parse_custom_replacements(specification)
+    replacements[phrase] = replacement
+    return serialize_custom_replacements(replacements)
+
+
+def remove_custom_replacement(specification: str, heard: str) -> str:
+    """Remove one persistent local correction by its normalized heard phrase."""
+    phrase = re.sub(r"\s+", " ", str(heard or "").strip().lower())
+    replacements = parse_custom_replacements(specification)
+    replacements.pop(phrase, None)
+    return serialize_custom_replacements(replacements)
 
 
 def _combined_spoken_replacements(

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import getpass
 import json
-import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -12,7 +11,9 @@ import win32api
 TASK_NAME = "Drew Local Voice Always Running"
 PROJECT_DIR = Path(__file__).resolve().parent
 LAUNCHER = PROJECT_DIR / "keepalive_launcher.py"
-PYTHONW = Path(os.environ["LOCALAPPDATA"]) / "hermes" / "hermes-agent" / "venv" / "Scripts" / "pythonw.exe"
+APP_LAUNCHER = PROJECT_DIR / "launch_glitchscribe.py"
+PYTHONW = PROJECT_DIR / ".venv" / "Scripts" / "pythonw.exe"
+ICON = PROJECT_DIR / "assets" / "drew-local-voice-tray.ico"
 
 TASK_TRIGGER_DAILY = 2
 TASK_TRIGGER_LOGON = 9
@@ -20,6 +21,27 @@ TASK_ACTION_EXEC = 0
 TASK_CREATE_OR_UPDATE = 6
 TASK_LOGON_INTERACTIVE_TOKEN = 3
 TASK_INSTANCES_IGNORE_NEW = 2
+
+
+def install_shortcuts() -> list[str]:
+    if not APP_LAUNCHER.is_file():
+        raise FileNotFoundError(f"GlitchScribe launcher not found: {APP_LAUNCHER}")
+    if not ICON.is_file():
+        raise FileNotFoundError(f"GlitchScribe icon not found: {ICON}")
+    shell = win32com.client.Dispatch("WScript.Shell")
+    locations = [
+        Path(shell.SpecialFolders("Desktop")) / "GlitchScribe.lnk",
+        Path(shell.SpecialFolders("Programs")) / "GlitchScribe.lnk",
+    ]
+    for path in locations:
+        shortcut = shell.CreateShortcut(str(path))
+        shortcut.TargetPath = str(PYTHONW)
+        shortcut.Arguments = f'"{APP_LAUNCHER}"'
+        shortcut.WorkingDirectory = str(PROJECT_DIR)
+        shortcut.IconLocation = f"{ICON},0"
+        shortcut.Description = "Open GlitchScribe local speech-to-text"
+        shortcut.Save()
+    return [str(path) for path in locations]
 
 
 def install() -> dict[str, object]:
@@ -33,7 +55,7 @@ def install() -> dict[str, object]:
     root = service.GetFolder("\\")
     definition = service.NewTask(0)
     definition.RegistrationInfo.Description = (
-        "Keeps Drew Local Voice running invisibly, starts it at sign-in, and checks every minute."
+        "Keeps GlitchScribe running invisibly, starts it at sign-in, and checks every minute."
     )
     definition.RegistrationInfo.Author = getpass.getuser()
 
@@ -78,11 +100,13 @@ def install() -> dict[str, object]:
         TASK_LOGON_INTERACTIVE_TOKEN,
     )
     registered.Run("")
+    shortcuts = install_shortcuts()
     return {
         "task": TASK_NAME,
         "pythonw": str(PYTHONW),
         "launcher": str(LAUNCHER),
         "enabled": bool(registered.Enabled),
+        "shortcuts": shortcuts,
     }
 
 

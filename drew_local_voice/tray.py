@@ -15,6 +15,9 @@ class SystemTrayIcon:
     """Native Windows notification icon with Tk-safe callbacks."""
 
     CALLBACK_MESSAGE = (win32con.WM_USER + 27) if os.name == "nt" else 0
+    EXTERNAL_OPEN_SETTINGS_MESSAGE = (
+        (win32con.WM_APP + 27) if os.name == "nt" else 0
+    )
     OPEN_SETTINGS = 1023
     TOGGLE_FLYOUT = 1024
     TOGGLE_DICTATION = 1025
@@ -27,13 +30,15 @@ class SystemTrayIcon:
         on_toggle_dictation: Callable[[int], None],
         on_open_settings: Callable[[], None],
         on_toggle_flyout: Callable[[], None],
-        tooltip: str = "Drew Local Voice — starting",
+        post_to_ui: Optional[Callable[[Callable[[], None]], bool]] = None,
+        tooltip: str = "GlitchScribe — starting",
     ) -> None:
         self.root = root
         self.icon_path = Path(icon_path)
         self.on_toggle_dictation = on_toggle_dictation
         self.on_open_settings = on_open_settings
         self.on_toggle_flyout = on_toggle_flyout
+        self.post_to_ui = post_to_ui
         self.tooltip = str(tooltip)[:127]
         self.hwnd = 0
         self.hicon = 0
@@ -62,6 +67,7 @@ class SystemTrayIcon:
                 win32con.WM_CLOSE: self._on_close,
                 win32con.WM_DESTROY: self._on_destroy,
                 self.CALLBACK_MESSAGE: self._on_notify,
+                self.EXTERNAL_OPEN_SETTINGS_MESSAGE: self._on_external_open_settings,
                 self._taskbar_created: self._on_taskbar_created,
             }
             window_class = win32gui.WNDCLASS()
@@ -125,10 +131,18 @@ class SystemTrayIcon:
                 pass
 
     def _post_to_tk(self, callback: Callable[[], None]) -> None:
+        if self.post_to_ui is not None:
+            self.post_to_ui(callback)
+            return
         try:
             self.root.after(0, callback)
         except Exception:
             pass
+
+    def _on_external_open_settings(self, hwnd, message, wparam, lparam):
+        del hwnd, message, wparam, lparam
+        self._post_to_tk(self.on_open_settings)
+        return 0
 
     def _on_notify(self, hwnd, message, wparam, lparam):
         del hwnd, message, wparam
@@ -161,16 +175,29 @@ class SystemTrayIcon:
                 None,
             )
             if command == self.TOGGLE_DICTATION:
+                self._restore_foreground(previous_foreground)
                 self._post_to_tk(
                     lambda: self.on_toggle_dictation(previous_foreground)
                 )
             elif command == self.OPEN_SETTINGS:
                 self._post_to_tk(self.on_open_settings)
             elif command == self.TOGGLE_FLYOUT:
+                self._restore_foreground(previous_foreground)
                 self._post_to_tk(self.on_toggle_flyout)
+            else:
+                self._restore_foreground(previous_foreground)
             win32gui.PostMessage(self.hwnd, win32con.WM_NULL, 0, 0)
         finally:
             win32gui.DestroyMenu(menu)
+
+    @staticmethod
+    def _restore_foreground(hwnd: int) -> None:
+        if not hwnd:
+            return
+        try:
+            win32gui.SetForegroundWindow(int(hwnd))
+        except win32gui.error:
+            pass
 
     def _on_taskbar_created(self, hwnd, message, wparam, lparam):
         del hwnd, message, wparam, lparam

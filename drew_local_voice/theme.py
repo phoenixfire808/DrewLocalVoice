@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 from dataclasses import dataclass
 import os
 import tkinter as tk
@@ -9,6 +11,12 @@ from typing import Optional
 
 THEME_CHOICES = ("system", "dark", "light")
 ACCENT_CHOICES = ("violet", "cyan", "blue", "emerald", "rose")
+
+DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+DWMWA_BORDER_COLOR = 34
+DWMWA_CAPTION_COLOR = 35
+DWMWA_TEXT_COLOR = 36
 
 
 @dataclass(frozen=True)
@@ -125,6 +133,81 @@ def build_palette(
         meter_trough="#242B39",
         bubble="#151A24",
     )
+
+
+def _windows_colorref(hex_color: str) -> int:
+    value = str(hex_color).strip().lstrip("#")
+    if len(value) != 6:
+        raise ValueError(f"Expected a six-digit color, got {hex_color!r}")
+    red = int(value[0:2], 16)
+    green = int(value[2:4], 16)
+    blue = int(value[4:6], 16)
+    return red | (green << 8) | (blue << 16)
+
+
+def apply_windows_titlebar_theme(
+    window: tk.Misc,
+    palette: ThemePalette,
+    *,
+    user32=None,
+    dwmapi=None,
+) -> bool:
+    """Match a decorated Tk window's native Windows caption to its palette."""
+    if os.name != "nt" and (user32 is None or dwmapi is None):
+        return False
+    try:
+        window.update_idletasks()
+        if user32 is None:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetParent.argtypes = [wintypes.HWND]
+            user32.GetParent.restype = wintypes.HWND
+        if dwmapi is None:
+            dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+            dwmapi.DwmSetWindowAttribute.argtypes = [
+                wintypes.HWND,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+        tk_handle = int(window.winfo_id())
+        parent_handle = int(user32.GetParent(tk_handle) or 0)
+        hwnd = parent_handle or tk_handle
+
+        def set_attribute(attribute: int, value: ctypes._SimpleCData) -> bool:
+            try:
+                result = dwmapi.DwmSetWindowAttribute(
+                    hwnd,
+                    attribute,
+                    ctypes.byref(value),
+                    ctypes.sizeof(value),
+                )
+                return int(result) == 0
+            except (AttributeError, OSError, TypeError, ValueError):
+                return False
+
+        dark_value = ctypes.c_int(1 if palette.mode == "dark" else 0)
+        immersive_applied = set_attribute(DWMWA_USE_IMMERSIVE_DARK_MODE, dark_value)
+        if not immersive_applied:
+            immersive_applied = set_attribute(
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                dark_value,
+            )
+
+        color_applied = False
+        for attribute, color in (
+            (DWMWA_CAPTION_COLOR, palette.surface),
+            (DWMWA_TEXT_COLOR, palette.text),
+            (DWMWA_BORDER_COLOR, palette.border),
+        ):
+            color_applied = set_attribute(
+                attribute,
+                ctypes.c_uint32(_windows_colorref(color)),
+            ) or color_applied
+        return immersive_applied or color_applied
+    except (AttributeError, OSError, tk.TclError, TypeError, ValueError):
+        return False
 
 
 def apply_ttk_theme(root: tk.Misc, palette: ThemePalette) -> ttk.Style:

@@ -9,6 +9,59 @@ from typing import Callable, Optional
 import numpy as np
 
 SAMPLE_RATE = 16_000
+_TERMINAL_OPERATOR_PATTERN = re.compile(r"(?:&&|--|[|/\\])")
+_SEMANTIC_WORD_PATTERN = re.compile(r"[^\W_]+(?:['’][^\W_]+)?", re.UNICODE)
+
+
+def reconcile_latest_tail(
+    final_text: str,
+    latest_text: str,
+    *,
+    minimum_overlap_words: int = 3,
+    maximum_tail_words: int = 32,
+) -> tuple[str, bool]:
+    """Append only a semantically aligned suffix omitted by the final pass."""
+    final = str(final_text or "").strip()
+    latest = str(latest_text or "").strip()
+    if (
+        not final
+        or not latest
+        or final == latest
+        or _TERMINAL_OPERATOR_PATTERN.search(final)
+        or _TERMINAL_OPERATOR_PATTERN.search(latest)
+    ):
+        return final, False
+    final_words = [
+        (match.group(0).casefold(), match.start(), match.end())
+        for match in _SEMANTIC_WORD_PATTERN.finditer(final)
+    ]
+    latest_words = [
+        (match.group(0).casefold(), match.start(), match.end())
+        for match in _SEMANTIC_WORD_PATTERN.finditer(latest)
+    ]
+    minimum = max(2, int(minimum_overlap_words))
+    maximum_overlap = min(len(final_words), len(latest_words) - 1)
+    for overlap in range(maximum_overlap, minimum - 1, -1):
+        final_suffix = [word[0] for word in final_words[-overlap:]]
+        last_start = len(latest_words) - overlap - 1
+        for start in range(last_start, -1, -1):
+            candidate = [
+                word[0] for word in latest_words[start : start + overlap]
+            ]
+            if candidate != final_suffix:
+                continue
+            tail_words = latest_words[start + overlap :]
+            if not tail_words or len(tail_words) > max(1, int(maximum_tail_words)):
+                continue
+            tail_start = latest_words[start + overlap - 1][2]
+            tail = latest[tail_start:]
+            if not tail.strip() or len(tail) > 2_000:
+                continue
+            base = re.sub(r"[,.;:!?…]+$", "", final.rstrip())
+            if tail[0].isalnum() and base and not base[-1].isspace():
+                tail = " " + tail
+            return (base + tail).strip(), True
+    return final, False
 
 
 def tail_is_quiet(
@@ -43,8 +96,8 @@ class TimestampCommitter:
     def __init__(
         self,
         *,
-        stability_lag_seconds: float = 1.0,
-        holdback_words: int = 4,
+stability_lag_seconds: float = 0.32,
+        holdback_words: int = 1,
         timestamp_tolerance_seconds: float = 0.45,
     ):
         self.stability_lag_seconds = max(0.0, float(stability_lag_seconds))
@@ -123,6 +176,8 @@ class StreamResult:
     windowed: bool = False
     words: tuple[TimedWord, ...] = ()
     stable_text: str = ""
+    reconciled_tail: bool = False
+    reconciled_tail_characters: int = 0
 
 
 class StreamingDictation:
@@ -133,17 +188,17 @@ class StreamingDictation:
         backend,
         profile,
         *,
-        on_partial: Optional[Callable[[StreamResult], None]] = None,
+on_partial: Optional[Callable[[StreamResult], None]] = None,
         on_error: Optional[Callable[[Exception], None]] = None,
-        interval_seconds: float = 0.7,
-        min_audio_seconds: float = 1.0,
-        min_new_audio_seconds: float = 0.45,
+        interval_seconds: float = 0.18,
+        min_audio_seconds: float = 0.45,
+        min_new_audio_seconds: float = 0.14,
         max_quiet_tail_seconds: float = 0.05,
         quiet_rms_threshold: float = 0.003,
         allow_quiet_tail_reuse: bool = False,
-        max_partial_audio_seconds: float = 30.0,
-        timestamp_stability_lag_seconds: float = 1.0,
-        timestamp_holdback_words: int = 4,
+        max_partial_audio_seconds: float = 28.0,
+        timestamp_stability_lag_seconds: float = 0.32,
+        timestamp_holdback_words: int = 1,
         timestamp_tolerance_seconds: float = 0.45,
         final_decoding_mode: str = "fast_full_buffer",
         final_worker_wait_seconds: float = 3.0,
@@ -250,7 +305,10 @@ class StreamingDictation:
             )
             with self._state_lock:
                 self._latest = result
-            if self.on_partial and result.text:
+            # Bubble preview should refresh on every completed pass, including
+            # empty text (clears stale provisional phrases) and repeated
+            # snapshots that still carry the latest transcript.
+            if self.on_partial:
                 self.on_partial(result)
             return result
 
@@ -320,11 +378,28 @@ class StreamingDictation:
                 audio,
                 fast=self.final_decoding_mode != "accurate_full_buffer",
             )
+        final_text = result.text
+        reconciled_tail = False
+        near_stop_limit = max(
+            int(2.0 * self.sample_rate),
+            self.min_new_samples * 2,
+        )
+        if (
+            latest is not None
+            and latest.text
+            and 0 <= int(audio.size) - latest.processed_samples <= near_stop_limit
+        ):
+            final_text, reconciled_tail = reconcile_latest_tail(
+                final_text,
+                latest.text,
+            )
         return StreamResult(
-            text=result.text,
+            text=final_text,
             processed_samples=result.processed_samples,
             inference_seconds=result.inference_seconds,
             completed_at=result.completed_at,
             reused_partial=False,
             stop_to_text_seconds=time.monotonic() - stop_started,
+            reconciled_tail=reconciled_tail,
+            reconciled_tail_characters=max(0, len(final_text) - len(result.text)),
         )

@@ -7,7 +7,12 @@ from unittest.mock import patch
 import numpy as np
 
 from local_voice import LocalVoiceApp, RuntimeProfile
-from streaming_dictation import StreamingDictation, TimedWord, TimestampCommitter
+from streaming_dictation import (
+    StreamingDictation,
+    TimedWord,
+    TimestampCommitter,
+    reconcile_latest_tail,
+)
 
 
 PROFILE = RuntimeProfile("base.en", "cuda", "int8_float16", 0, "Instant")
@@ -43,6 +48,86 @@ class FakeRecorder:
 
 
 class StreamingDictationTests(unittest.TestCase):
+    def test_reconciles_suffix_visible_in_latest_partial_but_missing_from_final(self):
+        merged, reconciled = reconcile_latest_tail(
+            "This is a long dictated message and the final pass ends here.",
+            "the final pass ends here with the words that were visible in the bubble.",
+        )
+
+        self.assertTrue(reconciled)
+        self.assertEqual(
+            merged,
+            "This is a long dictated message and the final pass ends here with the words that were visible in the bubble.",
+        )
+
+    def test_tail_reconciliation_rejects_real_word_changes_and_terminal_operators(self):
+        changed, changed_ok = reconcile_latest_tail(
+            "alpha beta gamma delta",
+            "beta gamma different ending",
+        )
+        terminal, terminal_ok = reconcile_latest_tail(
+            "run git status in the terminal",
+            "git status in the terminal && press enter",
+        )
+
+        self.assertFalse(changed_ok)
+        self.assertEqual(changed, "alpha beta gamma delta")
+        self.assertFalse(terminal_ok)
+        self.assertEqual(terminal, "run git status in the terminal")
+
+    def test_finalize_recovers_only_a_near_stop_partial_tail(self):
+        class SequencedBackend:
+            def __init__(self):
+                self.outputs = [
+                    "the final pass ends here with the missing final words",
+                    "A long message whose final pass ends here.",
+                ]
+
+            def transcribe_samples(self, samples, profile, fast=True):
+                return self.outputs.pop(0), {"transcribe_seconds": 0.01}
+
+        stream = StreamingDictation(
+            SequencedBackend(),
+            PROFILE,
+            min_audio_seconds=0.1,
+            min_new_audio_seconds=0.01,
+        )
+        audio = np.ones(16_000, dtype=np.float32)
+        stream.process_snapshot(audio)
+
+        result = stream.finalize(np.concatenate([audio, np.zeros(800, dtype=np.float32)]))
+
+        self.assertTrue(result.reconciled_tail)
+        self.assertEqual(
+            result.text,
+            "A long message whose final pass ends here with the missing final words",
+        )
+        self.assertGreater(result.reconciled_tail_characters, 0)
+
+    def test_finalize_does_not_merge_a_partial_far_before_stop(self):
+        class SequencedBackend:
+            def __init__(self):
+                self.outputs = [
+                    "the final pass ends here with an obsolete guess",
+                    "A long message whose final pass ends here.",
+                ]
+
+            def transcribe_samples(self, samples, profile, fast=True):
+                return self.outputs.pop(0), {"transcribe_seconds": 0.01}
+
+        stream = StreamingDictation(
+            SequencedBackend(),
+            PROFILE,
+            min_audio_seconds=0.1,
+            min_new_audio_seconds=0.01,
+        )
+        stream.process_snapshot(np.ones(16_000, dtype=np.float32))
+
+        result = stream.finalize(np.ones(64_001, dtype=np.float32))
+
+        self.assertFalse(result.reconciled_tail)
+        self.assertEqual(result.text, "A long message whose final pass ends here.")
+
     def test_stream_accepts_low_latency_timestamp_commit_profile(self):
         stream = StreamingDictation(
             backend=object(),
