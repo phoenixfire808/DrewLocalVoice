@@ -7,7 +7,7 @@ Restore GlitchScribe to the earlier working behavior without losing the current 
 - Phase: final acceptance / handoff
 - State: GlitchScribe/Nemotron tree and full Action Wheel restored; detached launcher is running with the local CUDA engine ready
 - Canonical project: `C:\\Users\\Drew\\Documents\\Jarvis_Context\\Projects\\DrewLocalVoice`
-- Last updated: 2026-08-07 11:06 CDT
+- Last updated: 2026-08-07 11:13 CDT
 
 ## Active To-Do
 - [x] Capture the restoration boundary and preserve the dirty rollback/config backups
@@ -80,9 +80,10 @@ Restore GlitchScribe to the earlier working behavior without losing the current 
 - 2026-08-07 10:53 CDT: Real smoke passed with the configured local model on automatic `cuda:0`: ready `true`, backend `transformers-rnnt`, language `en-US`, load `7.385s`, inference `1.863s`, clean unload `true`; recognized text was intentionally excluded from output.
 - 2026-08-07 10:53 CDT: Non-blocking runtime warnings remain from Transformers (`torch_dtype` deprecation and model-agnostic `max_length`); neither prevented model load or inference.
 - 2026-08-07 11:06 CDT: Live launcher receipt: `START_LOCAL_VOICE.cmd` returned successfully, PID `5256` is alive, and bounded readiness polling observed `engine_ready` for the configured Nemotron CUDA backend.
+- 2026-08-07 11:13 CDT: Created local commit `207a529` (`feat(glitchscribe): restore Nemotron STT and Action Wheel`) containing the scoped GlitchScribe runtime, Action Wheel, tests, dependency notices, launcher fix, and detailed tracker update. The running `pythonw.exe` PID `5256` remains alive.
 
 ## Handoff Notes
-- Restored source: `orchestrator/stt-base`; no Git history was rewritten and no commit/push was performed.
+- Restored source: `orchestrator/stt-base`; local release commit `207a529` was created without rewriting Git history. Public push is pending because this checkout has no configured remote.
 - Preserved dirty rollback: `C:\\Users\\Drew\\Documents\\Jarvis_Context\\Projects\\DrewLocalVoice-dirty-rollback-backup-20260807-1021` (folder, archive, and SHA-256 manifest).
 - Preserved pre-restore config: `%LOCALAPPDATA%\\DrewLocalVoice\\config.pre-glitchscribe-nemotron-20260807-1021.json`.
 - Runtime launch target: `START_LOCAL_VOICE.cmd` → project `.venv\\Scripts\\pythonw.exe` → `keepalive_launcher.py`.
@@ -113,4 +114,4 @@ Restore GlitchScribe to the earlier working behavior without losing the current 
 ### Rollback and release safety
 - Dirty rollback preserved at `C:\\Users\\Drew\\Documents\\Jarvis_Context\\Projects\\DrewLocalVoice-dirty-rollback-backup-20260807-1021`.
 - Pre-restore configuration preserved at `%LOCALAPPDATA%\\DrewLocalVoice\\config.pre-glitchscribe-nemotron-20260807-1021.json`.
-- No Git history has been rewritten. No public push has been attempted because this checkout has no configured remote; the local commit and exact destination must be verified before publishing.
+- Local commit `207a529` is ready for publication. No public push has been attempted because this checkout has no configured remote; add the exact approved GitHub remote before publishing.
