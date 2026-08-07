@@ -46,7 +46,7 @@ class WheelAction:
     requires_selection: bool = True
     mutates_selection: bool = True
     kind: str = "ai"
-    """ai | insert | copy | paste | open_ui | page"""
+    """ai | insert | copy | paste | open_ui | page | crew"""
 
 
 @dataclass(frozen=True)
@@ -89,15 +89,24 @@ class ActionWheelSession:
 
 DEFAULT_WHEEL_ACTIONS: tuple[WheelAction, ...] = (
     WheelAction(
+        id="send_to_crew",
+        label="Send to Crew",
+        description="Run the selected text through the AgentSandbox crew.",
+        instruction="!crew Process and analyze this text using the full crew.",
+        requires_selection=True,
+        mutates_selection=False,
+        kind="crew",
+    ),
+    WheelAction(
         id="upgrade_prompt",
         label="Upgrade prompt",
         description="Strengthen selection into a clearer local coding prompt.",
         instruction=(
-            "Upgrade the selected text into a stronger, more specific prompt for a "
-            "local coding assistant. Preserve intent. Return only the improved prompt."
+            "Upgrade the selected text into a stronger, more specific local coding prompt "
+            "without losing any of the original intent or details."
         ),
         requires_selection=True,
-        mutates_selection=True,
+        mutates_selection=False,
         kind="ai",
     ),
     WheelAction(
