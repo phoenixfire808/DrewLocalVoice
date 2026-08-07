@@ -5,9 +5,9 @@ Restore GlitchScribe to the earlier working behavior without losing the current 
 
 ## Status
 - Phase: GlitchScribe-only project consolidation
-- State: GlitchScribe/Nemotron tree is committed and running; public push is paused while the repository scope is unified around GlitchScribe
+- State: GlitchScribe/Nemotron tree and unified voice-suite layout are committed and running; public push remains paused until an approved remote is configured
 - Canonical project: `C:\\Users\\Drew\\Documents\\Jarvis_Context\\Projects\\DrewLocalVoice`
-- Last updated: 2026-08-07 11:30 CDT
+- Last updated: 2026-08-07 11:31 CDT
 
 ## Active To-Do
 - [x] Capture the restoration boundary and preserve the dirty rollback/config backups
@@ -115,14 +115,15 @@ Restore GlitchScribe to the earlier working behavior without losing the current 
 ### Rollback and release safety
 - Dirty rollback preserved at `C:\\Users\\Drew\\Documents\\Jarvis_Context\\Projects\\DrewLocalVoice-dirty-rollback-backup-20260807-1021`.
 - Pre-restore configuration preserved at `%LOCALAPPDATA%\\DrewLocalVoice\\config.pre-glitchscribe-nemotron-20260807-1021.json`.
-- Local commit `207a529` is ready for publication. No public push has been attempted because this checkout has no configured remote; add the exact approved GitHub remote before publishing.
+- Local commits `207a529`, `d7498d2`, and `6ca5a27` are ready for publication. No public push has been attempted because this checkout has no configured remote; add the exact approved GitHub remote before publishing.
 
 ## Scope Change — GlitchScribe Consolidation
 - 2026-08-07 11:21 CDT: Drew requested that this checkout be unified around the GlitchScribe project rather than publishing the mixed workspace immediately.
-- Public push is paused. The running GlitchScribe process and the two local release commits (`207a529`, `d7498d2`) are preserved.
+- Public push is paused. The running GlitchScribe process and the local release commits (`207a529`, `d7498d2`, `6ca5a27`) are preserved.
 - Unrelated dirty paths—including call-response work, window-spam/shield notes, research dumps, screenshots, integrations, and Hermes metadata—have not been deleted or moved. The next consolidation decision must define whether they should be archived outside the repo, ignored while retained locally, or intentionally incorporated.
 - 2026-08-07 11:30 CDT: Drew approved the unified voice-suite structure. Moved the call companion to `apps/call_response/`, Window Shield entry point to `tools/window_management/`, GlitchScribe plans/research to `docs/glitchscribe/`, and auxiliary trackers to `docs/call-response/` and `docs/windows/`; root launch/import shims preserve compatibility.
 - 2026-08-07 11:30 CDT: Added package entry points, cleared inherited `PYTHONPATH`/`PYTHONHOME` in the call-response launchers, updated documentation links, and added `.gitignore` coverage for Hermes metadata and generated artifacts without deleting those local files.
+- 2026-08-07 11:31 CDT: Created consolidation commit `6ca5a27` (`refactor(glitchscribe): unify local voice suite layout`) with the explicit app/tool/docs structure, compatibility shims, focused tests, integrations, and local-artifact boundaries.
 
 ## Approved Consolidation Plan — Unified Voice Suite
 - Keep the GlitchScribe runtime at the repository root so `START_LOCAL_VOICE.cmd` and the running detached process remain stable.
