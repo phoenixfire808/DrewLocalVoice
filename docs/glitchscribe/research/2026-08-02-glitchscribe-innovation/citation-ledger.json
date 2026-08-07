@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "sources": [
+    {
+      "id": 1,
+      "url": "https://docs.wisprflow.ai/articles/4816967992-how-to-use-command-mode",
+      "title": "",
+      "accessed": "2026-08-02"
+    },
+    {
+      "id": 2,
+      "url": "https://docs.wisprflow.ai/articles/5784437944-create-and-use-snippets",
+      "title": "",
+      "accessed": "2026-08-02"
+    },
+    {
+      "id": 3,
+      "url": "https://superwhisper.com/docs/modes/custom",
+      "title": "",
+      "accessed": "2026-08-02"
+    },
+    {
+      "id": 4,
+      "url": "https://superwhisper.com/docs/common-issues/context",
+      "title": "",
+      "accessed": "2026-08-02"
+    },
+    {
+      "id": 5,
+      "url": "https://www.cursorless.org/docs",
+      "title": "",
+      "accessed": "2026-08-02"
+    },
+    {
+      "id": 6,
+      "url": "https://code.visualstudio.com/docs/configure/accessibility/voice",
+      "title": "",
+      "accessed": "2026-08-02"
+    },
+    {
+      "id": 7,
+      "url": "https://www.getvoibe.com/help/developer-mode",
+      "title": "",
+      "accessed": "2026-08-02"
+    },
+    {
+      "id": 8,
+      "url": "https://github.com/cjpais/Handy",
+      "title": "",
+      "accessed": "2026-08-02"
+    },
+    {
+      "id": 9,
+      "url": "https://github.com/Beingpax/VoiceInk",
+      "title": "",
+      "accessed": "2026-08-02"
+    },
+    {
+      "id": 10,
+      "url": "https://talonvoice.com/docs",
+      "title": "",
+      "accessed": "2026-08-02"
+    },
+    {
+      "id": 11,
+      "url": "https://docs.elgato.com/streamdeck/sdk/guides/actions",
+      "title": "",
+      "accessed": "2026-08-02"
+    },
+    {
+      "id": 12,
+      "url": "https://obsproject.com/kb/browser-source",
+      "title": "",
+      "accessed": "2026-08-02"
+    },
+    {
+      "id": 13,
+      "url": "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3",
+      "title": "",
+      "accessed": "2026-08-02"
+    }
+  ]
+}

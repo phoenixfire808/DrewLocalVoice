@@ -4,16 +4,17 @@
 Restore GlitchScribe to the earlier working behavior without losing the current code or configuration until the failure mode is confirmed.
 
 ## Status
-- Phase: final acceptance / handoff
-- State: GlitchScribe/Nemotron tree and full Action Wheel restored; detached launcher is running with the local CUDA engine ready
+- Phase: GlitchScribe-only project consolidation
+- State: GlitchScribe/Nemotron tree is committed and running; public push is paused while the repository scope is unified around GlitchScribe
 - Canonical project: `C:\\Users\\Drew\\Documents\\Jarvis_Context\\Projects\\DrewLocalVoice`
-- Last updated: 2026-08-07 11:13 CDT
+- Last updated: 2026-08-07 11:30 CDT
 
 ## Active To-Do
 - [x] Capture the restoration boundary and preserve the dirty rollback/config backups
 - [x] Inventory branches and restore the newer GlitchScribe/Nemotron baseline
 - [x] Restore and verify the full selectable Action Wheel and configured `F8` entry
 - [x] Run focused tests, compilation checks, dependency checks, and a real local CUDA Nemotron smoke
+- [x] Consolidate repository scope around GlitchScribe before configuring a remote or publishing
 - [ ] Optional native microphone/focus/insertion acceptance — requires explicit authorization under `AGENTS.md`
 
 ## Decisions / Constraints
@@ -115,3 +116,24 @@ Restore GlitchScribe to the earlier working behavior without losing the current 
 - Dirty rollback preserved at `C:\\Users\\Drew\\Documents\\Jarvis_Context\\Projects\\DrewLocalVoice-dirty-rollback-backup-20260807-1021`.
 - Pre-restore configuration preserved at `%LOCALAPPDATA%\\DrewLocalVoice\\config.pre-glitchscribe-nemotron-20260807-1021.json`.
 - Local commit `207a529` is ready for publication. No public push has been attempted because this checkout has no configured remote; add the exact approved GitHub remote before publishing.
+
+## Scope Change — GlitchScribe Consolidation
+- 2026-08-07 11:21 CDT: Drew requested that this checkout be unified around the GlitchScribe project rather than publishing the mixed workspace immediately.
+- Public push is paused. The running GlitchScribe process and the two local release commits (`207a529`, `d7498d2`) are preserved.
+- Unrelated dirty paths—including call-response work, window-spam/shield notes, research dumps, screenshots, integrations, and Hermes metadata—have not been deleted or moved. The next consolidation decision must define whether they should be archived outside the repo, ignored while retained locally, or intentionally incorporated.
+- 2026-08-07 11:30 CDT: Drew approved the unified voice-suite structure. Moved the call companion to `apps/call_response/`, Window Shield entry point to `tools/window_management/`, GlitchScribe plans/research to `docs/glitchscribe/`, and auxiliary trackers to `docs/call-response/` and `docs/windows/`; root launch/import shims preserve compatibility.
+- 2026-08-07 11:30 CDT: Added package entry points, cleared inherited `PYTHONPATH`/`PYTHONHOME` in the call-response launchers, updated documentation links, and added `.gitignore` coverage for Hermes metadata and generated artifacts without deleting those local files.
+
+## Approved Consolidation Plan — Unified Voice Suite
+- Keep the GlitchScribe runtime at the repository root so `START_LOCAL_VOICE.cmd` and the running detached process remain stable.
+- Move the draft-only call companion implementation into `apps/call_response/`; retain root compatibility imports and `START_CALL_RESPONSE.cmd` wrappers so existing commands do not break.
+- Move the standalone Window Shield entry point into `tools/window-management/`; retain a root compatibility wrapper and keep the reusable implementation under `drew_local_voice/`.
+- Move GlitchScribe plans/research into `docs/glitchscribe/{plans,research}/`; move call-response and Windows operational material into `docs/call-response/` and `docs/windows/`.
+- Preserve separate runtime boundaries: repository unification does not grant call-control, outbound messaging, speech, automatic insertion, or cross-app side effects to the call companion.
+- Update imports, launcher paths, documentation links, and tests; then run focused import/compile checks and the call-response test slice without restarting the already-ready GlitchScribe process.
+- Do not delete `.hermes`, `.warp`, screenshots, audio, benchmark outputs, or other generated evidence during this phase. Classify them separately before deciding whether to archive or ignore them.
+
+## Consolidation Verification Receipts
+- 2026-08-07 11:30 CDT: `test_call_response.py` passed 5/5 after switching the focused import to `apps.call_response.call_response`.
+- 2026-08-07 11:30 CDT: `test_window_shield.py` passed 8/8; compatibility package imports and all moved wrapper/tool modules passed `py_compile`.
+- 2026-08-07 11:30 CDT: Stale path scan found no obsolete `docs/research/`, `docs/plans/`, or direct call-response imports in active package/test paths; remaining root references are documented compatibility shims or historical receipts.

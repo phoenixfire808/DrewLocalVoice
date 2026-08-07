@@ -5,6 +5,30 @@ speech-recognition model explicitly selected in the UI; the default is NVIDIA
 Nemotron 3.5 ASR Streaming 0.6B. No cloud speech service or hidden model
 fallback is used.
 
+## Unified voice suite layout
+
+The repository is organized as one local voice suite with explicit runtime
+boundaries:
+
+- The root `local_voice.py`, `drew_local_voice/`, and `START_LOCAL_VOICE.cmd`
+  are the primary GlitchScribe dictation runtime.
+- `apps/call_response/` contains the independently launched, draft-only phone
+  call companion. It can listen, transcribe, and prepare a local response draft
+  only after its explicit consent gate; it never answers, sends, speaks,
+  records to disk, inserts, or settles on Drew's behalf.
+- `tools/window_management/` contains the standalone Window Shield utility;
+  `drew_local_voice/window_shield.py` remains the reusable implementation seam.
+- `docs/glitchscribe/plans/` and `docs/glitchscribe/research/` contain the
+  GlitchScribe roadmap and research; `docs/call-response/` and `docs/windows/`
+  contain auxiliary operational trackers.
+- Root `call_response.py`, `window_shield.py`, and `START_CALL_RESPONSE.cmd`
+  remain compatibility shims for existing commands while new code uses the
+  explicit package paths.
+
+The repository layout is unified, but the applications remain separately
+started and separately approval-gated. GlitchScribe's local-first privacy and
+fail-closed insertion rules apply to every suite component.
+
 ## Dictation workflow
 
 1. Run `START_LOCAL_VOICE.cmd`. The launcher starts the existing single-instance

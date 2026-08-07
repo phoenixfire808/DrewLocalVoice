@@ -36,3 +36,10 @@ models/
 .cache/
 *.bin
 *.ct2
+
+# Hermes/agent workspace metadata is local operational state, not release source
+.hermes/
+.warp/
+
+# Generated screenshots, benchmark outputs, and captured evidence stay local
+artifacts/

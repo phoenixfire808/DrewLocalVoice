@@ -4,7 +4,7 @@
 
 GlitchScribe's voice Edit Mode product pattern, collision-safe hold/toggle
 shortcut sessions, global Escape cancellation behavior, and the integration
-analysis in `docs/research/2026-08-03-freeflow-integration-audit.md` were
+analysis in `docs/glitchscribe/research/2026-08-03-freeflow-integration-audit.md` were
 informed by [FreeFlow](https://github.com/zachlatta/freeflow), audited at commit
 `e63a232d088528bf86a8b28ea18ab7916ef84895`.
 
