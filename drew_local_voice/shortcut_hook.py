@@ -3,12 +3,41 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import threading
 from ctypes import wintypes
-from typing import Callable
+from typing import Callable, Optional
 
 from .insertion import SecondaryHotkeyTracker
 from .shortcut_sessions import ShortcutAction, ShortcutSessionController
+from .troubleshooting import TroubleshootingLog, default_log, record_troubleshooting
+
+
+def _troubleshoot(event: str, **fields: object) -> None:
+    """Emit a troubleshooting event without breaking the hotkey path."""
+    log = default_log()
+    if log is None:
+        return
+    pid = fields.get("pid")
+    if pid is None:
+        fields = {**fields, "pid": os.getpid()}
+    log.emit(event, **fields)
+
+
+def _troubleshoot_hook(
+    event: str,
+    *,
+    log: Optional[TroubleshootingLog],
+    **fields: object,
+) -> None:
+    """Emit on a caller-supplied log when available, otherwise the default."""
+    pid = fields.get("pid")
+    if pid is None:
+        fields = {**fields, "pid": os.getpid()}
+    if log is not None:
+        log.emit(event, **fields)
+        return
+    _troubleshoot(event, **fields)
 
 
 LLKHF_LOWER_IL_INJECTED = 0x02
@@ -154,6 +183,7 @@ class PhysicalShortcutHook:
         paste_last_hotkey: str = "",
         hold_enabled: bool = True,
         api_factory: Callable[[], Win32KeyboardHookApi] = Win32KeyboardHookApi,
+        troubleshooting_log: Optional[TroubleshootingLog] = None,
     ) -> None:
         self.callback = callback
         self.foreground_reader = foreground_reader
@@ -166,6 +196,7 @@ class PhysicalShortcutHook:
         )
         self.paste_last_tracker = SecondaryHotkeyTracker(paste_last_hotkey or "")
         self.api_factory = api_factory
+        self.troubleshooting_log = troubleshooting_log
         self.registered = threading.Event()
         self.error: str | None = None
         self.thread: threading.Thread | None = None
@@ -174,12 +205,17 @@ class PhysicalShortcutHook:
         self._api = None
         self._escape_down = False
         self._escape_consumed = False
+        self._press_count = 0
+        self._last_match_kind: str = ""
+        self._hold_key = str(hold_key)
+        self._latch_modifier = str(latch_modifier)
 
     def start(self) -> None:
         if self.thread is not None and self.thread.is_alive():
             return
         self.error = None
         self.registered.clear()
+        self._press_count = 0
         self.thread = threading.Thread(
             target=self._run,
             daemon=True,
@@ -187,6 +223,20 @@ class PhysicalShortcutHook:
         )
         self.thread.start()
         self.registered.wait(timeout=2.0)
+        if not self.registered.is_set():
+            _troubleshoot_hook(
+                "hotkey_hook_install_failed",
+                log=self.troubleshooting_log,
+                reason="register_timeout",
+                wait_seconds=2.0,
+            )
+            self.error = "Hook installation timed out"
+        elif self.error:
+            _troubleshoot_hook(
+                "hotkey_hook_install_failed",
+                log=self.troubleshooting_log,
+                reason=self.error,
+            )
 
     def stop(self) -> None:
         api = self._api
@@ -194,6 +244,11 @@ class PhysicalShortcutHook:
             api.post_quit(self.thread_id)
         if self.thread is not None and self.thread is not threading.current_thread():
             self.thread.join(timeout=2.0)
+        _troubleshoot_hook(
+            "hotkey_hook_stopped",
+            log=self.troubleshooting_log,
+            press_count=self._press_count,
+        )
 
     def _run(self) -> None:
         api = self.api_factory()
@@ -202,6 +257,11 @@ class PhysicalShortcutHook:
         try:
             self.hook_handle = int(api.install(self.handle_key_event))
             self.registered.set()
+            _troubleshoot_hook(
+                "hotkey_hook_installed",
+                log=self.troubleshooting_log,
+                thread_id=self.thread_id,
+            )
             api.message_loop()
         except OSError as exc:
             self.error = str(exc)
@@ -252,26 +312,66 @@ class PhysicalShortcutHook:
             target_window = int(self.foreground_reader())
             try:
                 self.secondary_callback("paste_last", target_window)
-            except Exception:
-                pass
+            except Exception as exc:
+                _troubleshoot_hook(
+                    "hotkey_callback_error",
+                    log=self.troubleshooting_log,
+                    action="paste_last",
+                    error_type=type(exc).__name__,
+                    error=str(exc)[:256],
+                )
             return ShortcutAction.CANCEL
         if not self.hold_enabled:
             return ShortcutAction.NONE
         if key is None:
             return ShortcutAction.NONE
+        # Record that the hook received a recognised key. This is the
+        # one event that answers Drew's "did the press even reach the
+        # app?" question without spamming the log on every typed character.
+        if is_down and key in {self._hold_key, self._latch_modifier}:
+            self._press_count += 1
+            _troubleshoot_hook(
+                "hotkey_pressed",
+                log=self.troubleshooting_log,
+                key=key,
+                hold_key=self._hold_key,
+                latch_modifier=self._latch_modifier,
+                press_count=self._press_count,
+            )
         action = self.controller.handle(
             key,
             is_down=is_down,
             injected=False,
         )
         if action is not ShortcutAction.NONE:
+            self._last_match_kind = action.name
             target_window = (
                 int(self.foreground_reader())
                 if action in {ShortcutAction.START_HOLD, ShortcutAction.START_LATCHED}
                 else 0
             )
-            self.callback(action, target_window)
+            _troubleshoot_hook(
+                "hotkey_match",
+                log=self.troubleshooting_log,
+                key=key,
+                action=action.name,
+                target_window=target_window,
+            )
+            try:
+                self.callback(action, target_window)
+            except Exception as exc:
+                _troubleshoot_hook(
+                    "hotkey_callback_error",
+                    log=self.troubleshooting_log,
+                    action=action.name,
+                    error_type=type(exc).__name__,
+                    error=str(exc)[:256],
+                )
         return action
 
     def reset_session(self) -> None:
         self.controller.reset()
+        _troubleshoot_hook(
+            "hotkey_session_reset",
+            log=self.troubleshooting_log,
+        )
