@@ -7,7 +7,91 @@ Restore GlitchScribe to the earlier working behavior without losing the current 
 - Phase: GlitchScribe-only project consolidation
 - State: GlitchScribe/Nemotron tree and unified voice-suite layout are committed and running; public push remains paused until an approved remote is configured
 - Canonical project: `C:\\Users\\Drew\\Documents\\Jarvis_Context\\Projects\\DrewLocalVoice`
-- Last updated: 2026-08-07 11:31 CDT
+- Last updated: 2026-08-07 22:38 CDT
+
+## Multi-Agent / CrewAI Track — Current Branch Map
+The 7-phase homegrown multi-agent build **is now on `main`** as of commit
+`191bd33 feat(glitchscribe): add local multi-agent orchestration` (13 files,
+~4,376 LOC). Earlier this session mistakenly thought it was still on the
+feature branch; a merge landed between sessions.
+
+| Branch | Tip | Status |
+|---|---|---|
+| `main` | `13db651` | GlitchScribe voice suite + 13 homegrown multi-agent modules |
+| `feature/homegrown-multi-agent-core` | `5e73b4d` | Source of `191bd33`; safe to delete after merge is verified |
+
+### Phase status (now on `main`)
+- [x] Phase 1 — Multi-agent core (`agents.py`, `crew.py`, `delegate.py`, `agent_tools.py`, `agent_llm.py`)
+- [x] Phase 2 — Flow engine (`flow_engine.py`: `@start`/`@listen`/`@router`, Pydantic state, events)
+- [x] Phase 3 — MCP integration (`mcp/`: protocol, Stdio/HTTP/SSE, static tool filter, reference FS server)
+- [x] Phase 4 — Memory + embeddings (`embedding.py`, `vector_store.py`, `memory.py`)
+- [x] Phase 5 — Structured outputs + IAL (`task_output.py`: `OutputSchema`, `IALBreaker`, `run_with_retry`)
+- [x] Phase 6 — Observability (`observability.py`: OTel tracer + NoOp fallback, `CrewInstrumentor`, `TokenUsageLogger`)
+- [x] Phase 7 — AgentSandbox bridge (`agentsandbox_client.py`, `voice_crew_bridge.py`, Action Wheel `kind="crew"`)
+
+### Open decisions (still pending Drew's call)
+1. Adopt CrewAI framework in Phase 7 or stay permanently homegrown (LiteLLM supply-chain risk flagged).
+2. Agentic model choice — Qwen2.5-Coder vs DeepSeek-V3.1 vs other (current default `LFM 2.5B` via Ollama).
+3. MCP server priority — local filesystem, code search, or other.
+4. Phone-call companion — share this infrastructure or stay independent.
+5. Merge `feature/homegrown-multi-agent-core` into `main`, or keep on feature branch until next GlitchScribe release.
+
+## Dockerization Track — Current Status (FINAL)
+
+**Scope:** Containerized AgentSandbox only. Host-native: Ollama, searxng-hermes, GlitchScribe.
+
+**Files on disk (verified 2026-08-07 ~21:30):**
+- `C:/Users/Drew/Documents/Jarvis_Context/Projects/docker/docker-compose.yml` — single `agentsandbox` service
+- `C:/Users/Drew/Documents/Jarvis_Context/Projects/docker/agentsandbox.Dockerfile` — Python 3.11-slim, deps from `pyproject.toml`
+- `C:/Users/Drew/Documents/Jarvis_Context/Projects/docker/README.md` — scope, layout, env vars, rollback
+
+**Live verification (2026-08-07 21:30):**
+| Endpoint | Result |
+|---|---|
+| Container `drew_agentsandbox` running, healthy | ✅ |
+| `GET http://127.0.0.1:8090/health` | ✅ HTTP 200 — `{"status":"ok","app":"AgentSandbox 0.2.0","db":"connected","workspace":"/app/workspace","active_jobs":0}` |
+| Container → host Ollama via `host.docker.internal:11434` | ✅ 5 models visible (LFM2.5 2.6B Q4_K_M, llama3.2:3b, hermes3:8b, LFM2.5 BF16, Qwen3.6 27B) |
+| Host Ollama `127.0.0.1:11434/api/tags` | ✅ HTTP 200 |
+| searxng-hermes `127.0.0.1:8888/` | ✅ HTTP 200 |
+| `data/agentsandbox.db` and `workspace/` bind-mounted on host | ✅ durable across container restarts |
+
+**Why AgentSandbox-only:**
+Docker Desktop on this host does not isolate GPUs at the device level — both RTX 5060 Ti and RTX 2070 SUPER are visible inside any container regardless of `--gpus count=1` or `--gpus device=1`. Verified empirically with `nvidia/cuda:12.4.1` test container. Containerizing Ollama would cause GPU contention with host-native GlitchScribe Nemotron.
+
+**How container reaches host Ollama:**
+- `AgentSandbox/src/agents.py` reads `OLLAMA_BASE_URL` (default `http://localhost:11434`)
+- Compose overrides to `http://host.docker.internal:11434` (Docker Desktop maps to host loopback)
+- `extra_hosts: host.docker.internal:host-gateway` provides Linux fallback
+
+**Env var name corrections made during bring-up:**
+- `AGENTSANDBOX_*` (my invention) → `SQLITE_DB`, `WORKSPACE_REPO`, `APP_HOST`, `APP_PORT` (what `src/api.py` actually reads)
+- These defaults in `api.py` are Windows paths (`C:/Users/Drew/...`); without overrides the container fails with `git -C C:/...` exit 128
+
+**Cleanup performed:**
+- mo-stack torn down: `mo-frontend`, `mo-backend`, `mo-ollama`, `mo-ollama-model-init`, `mo-searxng` all removed
+- `docker compose down` from `C:/Users/Drew/Documents/Jarvis_Context/Projects/ai-workspace/docker-compose.yml`
+- `hermes-agent` container removed
+- `searxng-hermes` kept (the keeper on :8888)
+- ~10.8 GB disk reclaimed (build cache + duplicate Hermes image)
+
+**Pre-existing services NOT touched:**
+- Host Ollama — running on PID 18940, port 11434
+- searxng-hermes container — running on :8888
+- GlitchScribe — host-native (not containerized by design)
+
+**Rollback:**
+```bash
+docker compose down
+```
+Container stops and is removed; bind-mounted `data/` and `workspace/` stay on the host. Host Ollama and searxng-hermes are unaffected.
+
+**Out of scope (not pursued):**
+- Containerizing Ollama (GPU isolation broken)
+- Containerizing GlitchScribe (Win32/Tk/Voicemeeter cannot run in Linux container)
+- Containerizing searxng (already containerized separately as searxng-hermes)
+- Debugging NVIDIA Container Toolkit GPU isolation (could be a separate 30-60 min task)
+
+
 
 ## Active To-Do
 - [x] Capture the restoration boundary and preserve the dirty rollback/config backups
@@ -138,3 +222,79 @@ Restore GlitchScribe to the earlier working behavior without losing the current 
 - 2026-08-07 11:30 CDT: `test_call_response.py` passed 5/5 after switching the focused import to `apps.call_response.call_response`.
 - 2026-08-07 11:30 CDT: `test_window_shield.py` passed 8/8; compatibility package imports and all moved wrapper/tool modules passed `py_compile`.
 - 2026-08-07 11:30 CDT: Stale path scan found no obsolete `docs/research/`, `docs/plans/`, or direct call-response imports in active package/test paths; remaining root references are documented compatibility shims or historical receipts.
+
+## Active UI / Local-AI Improvement Pass — 2026-08-07 22:26 CDT
+
+### User-approved scope
+Drew requested a full GlitchScribe product pass covering the native UI, local AI transformation path, launcher, tray, overlay, and editor integrations. The goal is a polished, functional experience, not a visual-only mockup.
+
+### Execution boundary
+- Canonical workspace: `C:\\Users\\Drew\\Documents\\Jarvis_Context\\Projects\\DrewLocalVoice`
+- Branch: `main`
+- Preserve all existing dirty changes and the untracked `NUL`/inventory artifacts until separately reviewed; do not reset or clean.
+- Parent-owned implementation and verification; no commits, pushes, external sends, or native focus/microphone acceptance without explicit approval.
+- Research discovery must use local SearXNG at `http://127.0.0.1:8888`; selected source pages are retrieved directly and must represent distinct domains.
+- Final validation is deferred until implementation settles, then run as one consolidated batch.
+
+### Active to-do (keep this list current)
+- [x] Inventory the current native UI, local-AI transformation, launcher/tray/overlay, and editor-integration seams plus dirty-file ownership.
+- [x] Research 10 non-duplicate web sources and record source-grounded UI/product recommendations.
+- [>] Implement the highest-value visual and functional fixes across the approved surface while preserving Preview/apply safety and local-only routing.
+- [ ] Exercise the local AI transformation path and make the launcher/tray/overlay/editor seams prove their contracts without claiming native acceptance from synthetic checks.
+- [ ] Run one final consolidated verification batch and append exact receipts, blockers, and rollback notes.
+
+### Scope inventory to preserve
+- Native UI: `drew_local_voice/settings_ui.py`, `drew_local_voice/ui.py`, `drew_local_voice/theme.py`, `drew_local_voice/preview_widget.py`, `drew_local_voice/ai/preview_ui.py`, `drew_local_voice/ai/action_wheel.py`, `local_voice.py`.
+- Local AI: `drew_local_voice/ai/providers.py`, `drew_local_voice/ai/workflows.py`/`workflows.py` where present, `drew_local_voice/ai/preview.py`, context/redaction seams, and the selected local Ollama/llama.cpp route.
+- Runtime surfaces: `START_LOCAL_VOICE.cmd`, `keepalive_launcher.py`, `launch_glitchscribe.py`, `drew_local_voice/tray.py`, `dictation_overlay.py`, `streaming_dictation.py`, and `drew_local_voice/shortcut_hook.py`.
+- Editor integration: `integrations/vscode-project-ear/` and the existing project-ear/IPC tests. Treat Cursor/VS Code/VSCodium/Windsurf as separate compatibility gates.
+
+### Research / implementation receipts
+- 2026-08-07 22:26 CDT: Scope confirmed by Drew as the full sweep. Repository inventory found the existing modular UI, Action Wheel, local provider, launcher, tray, overlay, and VS Code-compatible integration seams. The local SearXNG smoke command reached the service but the first JSON formatter had a quoting error; no research result was counted from that failed formatting attempt.
+- 2026-08-07 22:26 CDT: Existing plan documents confirm Deep Transform/clipboard work is present in historical/current dirty state, but the real Ollama acceptance receipt must be re-established before marking the local transformation path complete.
+- 2026-08-07 22:38 CDT: Rechecked live loopback services: Ollama is healthy on `127.0.0.1:11434` and exposes the installed LFM 2.5 Q4 model; the separate llama.cpp server on `127.0.0.1:8080` exposes only the stale `qwen3-coder-local` model. This confirmed the existing GlitchScribe auxiliary route was mismatched to the selected configuration.
+- 2026-08-07 22:38 CDT: Completed the 10-source UI/product research pass. The source matrix and retrieval limitations are recorded in `docs/glitchscribe/research/2026-08-07-ui-local-ai-improvement-sources.md`; discovery used local SearXNG and selected pages were retrieved directly.
+- 2026-08-07 22:38 CDT: Changed the local transformation default to Ollama `127.0.0.1:11434` with the installed LFM 2.5 Q4 model, added in-memory migration away from the stale `qwen3-coder-local` default, and added `think: false` only for the Ollama-compatible request path.
+- 2026-08-07 22:38 CDT: Added a user-initiated Control Lab `TEST LOCAL AI TRANSFORMATION` action. It uses a synthetic sample, the real provider, cancellation, runtime status, and the existing PreviewGate/AIPreviewCard; it cannot mutate an external target because its preview has no selection identity.
+- 2026-08-07 22:38 CDT: Improved Action Wheel keyboard parity (arrow/Home/End/Enter/Space), virtual-desktop placement, and local-AI preview-card centering. Existing target capture, preview approval, and fail-closed insertion gates remain unchanged.
+
+## Active Settings + Local-Model Reliability Pass — 2026-08-07
+
+### User-requested scope
+- Make the full settings surface reliably resettable and persistable.
+- Add a clear reset control with confirmation and rollback-safe behavior.
+- Exercise the configured local model functions, including model discovery, transformation, preview staging, cancellation/error reporting, and settings-to-provider wiring.
+- Keep primary ASR settings, local AI permissions, and preview/apply safety boundaries separate.
+
+### Active to-do
+- [>] Audit every settings save/reset path and the Control Lab dialog lifecycle.
+- [ ] Implement a persisted reset-to-defaults workflow with explicit confirmation.
+- [ ] Add local-model discovery/health and transformation acceptance coverage.
+- [ ] Verify settings, reset, provider, preview, and launcher contracts in one final batch.
+- [ ] Append exact receipts and remaining native-UI limitations.
+
+## Active CrisperWhisper Integration + Desktop Replacement Pass — 2026-08-08
+
+### User-requested scope
+- Run the latest project version through the desktop launcher without disturbing unrelated desktop applications.
+- Confirm whether the desktop shortcuts point at a separate copy or the canonical workspace; preserve the current source tree and dirty changes.
+- Integrate Nyra CrisperWhisper 2.0 as an explicit optional primary ASR backend with verbatim/intended mode control, word timings, lazy loading, and fail-closed local model availability.
+- Keep existing Nemotron/faster-whisper defaults and local-only safety boundaries intact.
+
+### Execution boundary
+- Canonical workspace: `C:\\Users\\Drew\\Documents\\Jarvis_Context\\Projects\\DrewLocalVoice` on `main`.
+- Desktop shortcuts resolved to the same canonical workspace: `Drew Local Voice.lnk` targets the project `local_voice.py`; `GlitchScribe.lnk` targets the project `launch_glitchscribe.py` through `.venv`.
+- Preserve all existing dirty changes and untracked `NUL`/inventory artifacts; do not reset, clean, commit, or push.
+- Parent-owned implementation and verification; no workers, external sends, or unrelated process termination.
+- On Windows use the CrisperWhisper Transformers backend; do not install the Linux-only CT2 wheel path. Do not make first-run model downloads implicit.
+
+### Active to-do
+- [>] Inspect and pin CrisperWhisper package/API and choose the explicit local model/cache contract.
+- [ ] Add the CrisperWhisper backend adapter and model/settings wiring without changing the default ASR.
+- [ ] Add verbatim/intended mode and word-timing mapping into the existing `StreamResult` contract.
+- [ ] Run the latest source through the project launcher, verify the exact process/health receipt, then update the desktop shortcut only if it is stale.
+- [ ] Run focused adapter/settings/launcher checks and append exact receipts, license notes, and rollback path.
+
+### Research receipts
+- 2026-08-08: User-supplied CrisperWhisper repository, DOCS.md, arXiv paper, Hugging Face model card, PyPI release metadata, Nyra release post, and Nyra attention-to-aligner article were retrieved directly. Key constraints: explicit `verbatim`/`intended` modes; word timings; Transformers backend on Windows; CT2 path is Linux x86_64; standard model weights use Nyra's non-commercial research license; inference code is MIT; package release observed as `2.0.2`.
+- 2026-08-08: Desktop shortcut inspection found both shortcuts resolve to the canonical workspace, so there is no separate desktop source tree to copy over the project. Current keepalive process is the project's `.venv` launcher and will be restarted only after the integration is ready.

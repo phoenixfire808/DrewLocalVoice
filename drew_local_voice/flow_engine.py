@@ -168,6 +168,7 @@ class FlowStepEvent:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class FlowState:
     """Base class for flow-specific state.
 
