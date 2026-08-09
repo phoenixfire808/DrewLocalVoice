@@ -2588,6 +2588,8 @@ class LocalVoiceApp:
         self.busy = False
         self.hotkey_started_recording = False
         self.target_window = 0
+        self._last_safe_target_window = 0
+        self._idle_target_watch_job = None
         self.last_text = ""
         self.live_committer = LiveCommitter(holdback_words=0)
         self.command_debouncer = CommandDebouncer(self.config.command_wait_seconds)
@@ -2627,6 +2629,7 @@ class LocalVoiceApp:
             on_position_changed=self._save_overlay_position,
             size=(self.config.overlay_width, self.config.overlay_height),
             on_size_changed=self._save_overlay_size,
+            on_mouse_event=self._on_overlay_mouse_event,
             palette=self.palette,
         )
         self.streaming_bubble = StreamingBubble(
@@ -2644,6 +2647,9 @@ class LocalVoiceApp:
             border_width=self.config.bubble_border_width,
             palette=self.palette,
             on_offset_changed=self._save_bubble_offset,
+        )
+        self._idle_target_watch_job = self.root.after(
+            150, self._track_idle_foreground_target
         )
         self.ui_callback_poll_job = self.root.after(15, self._drain_ui_callbacks)
         tray_mod = _lazy_import("drew_local_voice.tray")
@@ -2980,8 +2986,67 @@ class LocalVoiceApp:
                 conflict_error=bool(self.hold_shortcut_error),
             )
 
+    def _track_idle_foreground_target(self) -> None:
+        if os.name == "nt" and not self.recording and not self.busy:
+            try:
+                hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+                owner_pid = ctypes.c_ulong(0)
+                if hwnd:
+                    ctypes.windll.user32.GetWindowThreadProcessId(
+                        hwnd, ctypes.byref(owner_pid)
+                    )
+                if hwnd and int(owner_pid.value) != os.getpid():
+                    if hwnd != self._last_safe_target_window:
+                        self._last_safe_target_window = hwnd
+                        append_runtime_event(
+                            "idle_target_window_updated",
+                            pid=os.getpid(),
+                            target_window=hwnd,
+                        )
+            except (AttributeError, OSError, TypeError):
+                pass
+        try:
+            self._idle_target_watch_job = self.root.after(
+                150, self._track_idle_foreground_target
+            )
+        except tk.TclError:
+            self._idle_target_watch_job = None
+
+    def _on_overlay_mouse_event(self, event_name: str) -> None:
+        controls = {}
+        for name in ("action_control", "settings_control", "hide_control"):
+            control = getattr(self.overlay, name, None)
+            if control is None:
+                continue
+            try:
+                controls[name] = {
+                    "x": int(control.winfo_rootx()),
+                    "y": int(control.winfo_rooty()),
+                    "width": int(control.winfo_width()),
+                    "height": int(control.winfo_height()),
+                }
+            except tk.TclError:
+                continue
+        append_runtime_event(
+            "overlay_mouse_event",
+            pid=os.getpid(),
+            event_name=str(event_name),
+            controls=controls,
+        )
+
     def _toggle_from_overlay(self) -> None:
-        self.toggle_recording(True)
+        if self.busy:
+            self.toggle_recording(True)
+        elif self.recording:
+            self.stop_recording()
+        else:
+            target_window = int(
+                self._last_safe_target_window or self.target_window or 0
+            )
+            self.start_recording(
+                True,
+                target_window_override=target_window,
+            )
 
     def _toggle_from_tray(self, target_window: int) -> None:
         if self.busy:
@@ -8578,6 +8643,15 @@ class LocalVoiceApp:
             decision = self.live_committer.finalize(prepared)
             insertion_conflict = decision.conflict or self.live_insertion_suspended
             final_target_safe = self._target_is_active(target_window)
+            if not final_target_safe and target_window:
+                append_runtime_event(
+                    "final_target_restore_attempted",
+                    pid=os.getpid(),
+                    target_window=target_window,
+                )
+                force_foreground_window(int(target_window))
+                time.sleep(0.05)
+                final_target_safe = self._target_is_active(target_window)
             payload = decision.text_to_insert
             if not self.session_live_payload and prepared_context.prefix:
                 payload = prepared_context.prefix + payload

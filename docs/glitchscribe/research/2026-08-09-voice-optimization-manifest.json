@@ -1,0 +1,80 @@
+{
+  "brief_receipt": {
+    "brief_id": "glitchscribe-voice-optimization-20260809",
+    "brief_version": 3,
+    "interpreted_objective": "Source-grounded evidence dossier on local Windows STT optimization covering faster-whisper/CUDA, sounddevice/WASAPI capture, VAD/endpointing, UI Automation/SendInput/Unicode text insertion, Tk/Win32 overlay mouse, and observability checklists",
+    "subquestion_count": 6,
+    "query_lanes": ["primary_official", "independent_measurements", "counterevidence"],
+    "source_requirements": "5+ useful domains, primary/official prioritized, independent corroboration, counterevidence labeled",
+    "freshness_jurisdiction": "Prefer 2024-2026; foundational official docs retained",
+    "parent_verification": "2026-08-09: expanded worker dossier from 4 to 7 domains and independently verified live mouse-driven insertion acceptance"
+  },
+  "effective_route": {
+    "provider": "minimax-oauth",
+    "model": "MiniMax-M2.7-highspeed",
+    "reasoning_effort": "ultra",
+    "note": "The worker receipt says the MiniMax route was specified but not actually routed through Hermes delegation; evidence was gathered through local SearXNG/direct URL extraction. This limitation is retained rather than overstated."
+  },
+  "coverage": {
+    "worker_queries_run": 11,
+    "worker_discoveries": 110,
+    "worker_attempted_pages": 13,
+    "parent_additional_sources": 4,
+    "documents": 10,
+    "domains": 7,
+    "evidence_records": 11,
+    "minimum_useful_domains_met": true,
+    "minimum_evidence_records_met": true
+  },
+  "source_domain_counts": {
+    "github.com": 3,
+    "learn.microsoft.com": 2,
+    "docs.python.org": 1,
+    "python-sounddevice.readthedocs.io": 1,
+    "www.tcl-lang.org": 2,
+    "opentelemetry.io": 1,
+    "onnxruntime.ai": 1
+  },
+  "files": {
+    "brief": "C:/Users/Drew/Documents/Jarvis_Context/Projects/DrewLocalVoice/docs/glitchscribe/research/2026-08-09-voice-optimization-research_brief.json",
+    "dossier": "C:/Users/Drew/Documents/Jarvis_Context/Projects/DrewLocalVoice/docs/glitchscribe/research/2026-08-09-voice-optimization-dossier.md",
+    "evidence_jsonl": "C:/Users/Drew/Documents/Jarvis_Context/Projects/DrewLocalVoice/docs/glitchscribe/research/2026-08-09-voice-optimization-evidence.jsonl",
+    "manifest_json": "C:/Users/Drew/Documents/Jarvis_Context/Projects/DrewLocalVoice/docs/glitchscribe/research/2026-08-09-voice-optimization-manifest.json"
+  },
+  "research_constraints_met": {
+    "local_searxng": true,
+    "no_silent_cloud_search": true,
+    "no_qwen_coder": true,
+    "robots_respected": true,
+    "no_source_page_execution": true,
+    "privacy_preserved": true
+  },
+  "parent_live_acceptance": {
+    "app_pid": 44928,
+    "launcher_pid": 42904,
+    "mouse_control_click": true,
+    "external_target_preserved": true,
+    "target_safe": true,
+    "final_insert_sent": true,
+    "insertion_method": "unicode",
+    "sent_chars": 59,
+    "whisper_inference_seconds": 1.87,
+    "audio_seconds": 5.313
+  },
+  "limitations": [
+    "RTX 2070 SUPER not directly benchmarked; RTX 3070 Ti used as proxy",
+    "No independent third-party RTX 2070 SUPER faster-whisper benchmark found in this bounded run",
+    "OpenAI Whisper PDF extraction was attempted but local pypdf was unavailable and it is not counted as accepted evidence",
+    "Tk pointer grab plus no-activate behavior remains Windows-integration-sensitive",
+    "MiniMax-M2.7-highspeed was specified in the brief but the worker reports that it was not routed through Hermes delegation"
+  ],
+  "changed_paths": [
+    "C:/Users/Drew/Documents/Jarvis_Context/Projects/DrewLocalVoice/docs/glitchscribe/research/2026-08-09-voice-optimization-research_brief.json",
+    "C:/Users/Drew/Documents/Jarvis_Context/Projects/DrewLocalVoice/docs/glitchscribe/research/2026-08-09-voice-optimization-dossier.md",
+    "C:/Users/Drew/Documents/Jarvis_Context/Projects/DrewLocalVoice/docs/glitchscribe/research/2026-08-09-voice-optimization-evidence.jsonl",
+    "C:/Users/Drew/Documents/Jarvis_Context/Projects/DrewLocalVoice/docs/glitchscribe/research/2026-08-09-voice-optimization-manifest.json",
+    "C:/Users/Drew/Documents/Jarvis_Context/Projects/DrewLocalVoice/GLITCHSCRIBE_OPTIMIZATION_ROADMAP.md",
+    "C:/Users/Drew/Documents/Jarvis_Context/Projects/DrewLocalVoice/GLITCHSCRIBE_RUNTIME_CHECKLIST.md"
+  ],
+  "generated_utc": "2026-08-09T23:10:00Z"
+}

@@ -567,3 +567,23 @@ Manual test contract after this fix: select text in an editable field, press `Ct
 - [x] Restarted patched runtime: launcher PID `40644`, app PID `40564`.
 - [x] Native Windows Forms editable-target smoke passed: `target_safe=true`, `final_insert_sent=true`, Unicode injection method, 5 characters sent, and CUDA transcription completed in `1.601s`.
 - [ ] Drew manual acceptance: speak one normal sentence while the real chat field is focused and confirm insertion.
+
+## Mouse-driven target restoration and acceptance — 2026-08-09
+
+- [x] Added privacy-safe `overlay_mouse_event` receipts for control clicks, drag capture/release, resize capture/release, and exact control geometry.
+- [x] Added local pointer capture during drag/resize and deterministic release on button-up.
+- [x] Diagnosed the mouse-specific insertion failure: mouse clicks reached the action control, but the overlay HWND became the insertion target and final safety correctly blocked insertion.
+- [x] Added idle external foreground-target tracking so mouse-started dictation preserves the last external target HWND.
+- [x] Added final target restoration before the final insertion safety check; failure remains fail-closed.
+- [x] Focused feature suite: `Ran 53 tests` / `OK`.
+- [x] Native editable-target mouse acceptance on live app PID `44928`: action control clicked twice, target HWND `530076` preserved, microphone peak `0.03572924`, audio `5.313s`, Whisper inference `1.870s`, `target_safe=true`, `final_insert_sent`, Unicode, `59` characters.
+- [ ] Drew manual acceptance in the real chat field; no message send is performed by the agent.
+
+## Optimization research, roadmap, and checklist — 2026-08-09
+
+- [x] Created source brief: `docs/glitchscribe/research/2026-08-09-voice-optimization-research_brief.json`.
+- [x] Reconciled research dossier with parent-added official sources; accepted coverage is `11` evidence records across `7` domains.
+- [x] Created `GLITCHSCRIBE_OPTIMIZATION_ROADMAP.md` with options, defaults, trade-offs, prerequisites, gates, rollback paths, and next intentions.
+- [x] Created `GLITCHSCRIBE_RUNTIME_CHECKLIST.md` with startup, engine, microphone, hotkey, mouse, visual, recovery, timing, and privacy gates.
+- [x] Research limitations recorded: no direct RTX 2070 SUPER benchmark; OpenAI PDF extraction unavailable; worker reports MiniMax route was specified but not actually delegated through Hermes.
+- [ ] Phase 1 next: implement a read-only doctor/health receipt before changing model, VAD, or capture defaults.

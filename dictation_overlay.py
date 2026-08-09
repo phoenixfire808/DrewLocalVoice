@@ -321,6 +321,7 @@ class DictationOverlay:
         on_position_changed: Optional[Callable[[int, int], None]] = None,
         size: Optional[tuple[int, int]] = None,
         on_size_changed: Optional[Callable[[int, int], None]] = None,
+        on_mouse_event: Optional[Callable[[str], None]] = None,
         palette: Optional[ThemePalette] = None,
     ):
         self.root = root
@@ -330,6 +331,7 @@ class DictationOverlay:
         self.on_position_changed = on_position_changed
         self.width, self.height = clamp_overlay_size(*(size or (self.WIDTH, self.HEIGHT)))
         self.on_size_changed = on_size_changed
+        self.on_mouse_event = on_mouse_event
         self.palette = palette or build_palette("dark", "violet")
         self._drag_origin: Optional[tuple[int, int, int, int]] = None
         self._resize_origin: Optional[tuple[int, int, int, int]] = None
@@ -495,6 +497,40 @@ class DictationOverlay:
             drag_handle.bind("<B1-Motion>", self._drag_motion)
             drag_handle.bind("<ButtonRelease-1>", self._drag_end)
 
+    def _notify_mouse_event(self, event_name: str) -> None:
+        callback = self.on_mouse_event
+        if callback is None:
+            return
+        try:
+            callback(str(event_name))
+        except Exception:
+            # Pointer diagnostics must never break overlay interaction.
+            pass
+
+    def _begin_pointer_capture(self, event_name: str) -> None:
+        self._notify_mouse_event(event_name + "_started")
+        try:
+            self.window.grab_set()
+        except tk.TclError:
+            self._notify_mouse_event(event_name + "_capture_failed")
+        else:
+            self._notify_mouse_event(event_name + "_capture_started")
+
+    def _end_pointer_capture(self, event_name: str) -> None:
+        try:
+            self.window.grab_release()
+        except tk.TclError:
+            pass
+        self._notify_mouse_event(event_name + "_ended")
+
+    def _activate_control(
+        self,
+        callback: Callable[[], None],
+        accessible_name: str,
+    ) -> None:
+        self._notify_mouse_event("control_click:" + accessible_name)
+        callback()
+
     def _control_label(
         self, text: str, callback: Callable[[], None], accessible_name: str
     ) -> tk.Label:
@@ -509,7 +545,10 @@ class DictationOverlay:
             cursor="hand2",
             padx=2,
         )
-        label.bind("<Button-1>", lambda _event: callback())
+        label.bind(
+            "<Button-1>",
+            lambda _event: self._activate_control(callback, accessible_name),
+        )
         label.bind(
             "<Enter>",
             lambda _event: label.configure(bg=self.palette.surface_alt),
@@ -569,6 +608,7 @@ class DictationOverlay:
             int(event.x_root),
             int(event.y_root),
         )
+        self._begin_pointer_capture("drag")
 
     def _drag_motion(self, event) -> None:
         if self._drag_origin is None:
@@ -597,6 +637,7 @@ class DictationOverlay:
         self.position = (x, y)
         self.window.geometry(f"{self.width}x{self.height}+{x}+{y}")
         self._drag_origin = None
+        self._end_pointer_capture("drag")
         if self.on_position_changed is not None:
             self.on_position_changed(x, y)
 
@@ -607,6 +648,7 @@ class DictationOverlay:
             int(event.x_root),
             int(event.y_root),
         )
+        self._begin_pointer_capture("resize")
 
     def _resize_motion(self, event) -> None:
         if self._resize_origin is None:
@@ -628,6 +670,7 @@ class DictationOverlay:
             return
         self._resize_motion(event)
         self._resize_origin = None
+        self._end_pointer_capture("resize")
         if self.on_size_changed is not None:
             self.on_size_changed(self.width, self.height)
 
