@@ -7,6 +7,13 @@ from typing import Iterable
 NEMOTRON_MODEL_ID = "nemotron-3.5-asr-streaming-0.6b"
 NEMOTRON_MODEL_LABEL = "Nemotron 3.5 ASR Streaming 0.6B"
 NEMOTRON_SOURCE_FILENAME = "nemotron-3.5-asr-streaming-0.6b .safetensors"
+CRISPERWHISPER_MODEL_PREFIX = "crisperwhisper:"
+CRISPERWHISPER_MODEL_IDS = (
+    "crisperwhisper:large",
+    "crisperwhisper:turbo",
+    "crisperwhisper:medium",
+    "crisperwhisper:small",
+)
 DEFAULT_PRIMARY_MODEL = NEMOTRON_MODEL_ID
 
 BUILT_IN_MODELS = (
@@ -15,6 +22,7 @@ BUILT_IN_MODELS = (
     "base.en",
     "small.en",
     "distil-large-v3.5",
+    *CRISPERWHISPER_MODEL_IDS,
 )
 
 
@@ -66,6 +74,10 @@ def model_backend(model_identifier: str) -> str:
     normalized = identifier.replace("\\", "/")
     name = normalized.rsplit("/", 1)[-1].casefold()
     parent = normalized.rsplit("/", 1)[0].casefold() if "/" in normalized else ""
+    if identifier.casefold().startswith(CRISPERWHISPER_MODEL_PREFIX):
+        suffix = identifier.casefold().split(":", 1)[1]
+        if suffix in {"large", "turbo", "medium", "small"}:
+            return "crisperwhisper-transformers"
     if (
         identifier.casefold() == NEMOTRON_MODEL_ID
         or name == NEMOTRON_MODEL_ID
@@ -81,17 +93,30 @@ def model_backend(model_identifier: str) -> str:
 
 def model_display_name(model_identifier: str) -> str:
     identifier = validate_model_identifier(model_identifier)
-    if model_backend(identifier) == "transformers-rnnt":
+    backend = model_backend(identifier)
+    if backend == "transformers-rnnt":
         return NEMOTRON_MODEL_LABEL
+    if backend == "crisperwhisper-transformers":
+        size = identifier.split(":", 1)[1].replace("_", " ").title()
+        return f"CrisperWhisper 2.0 {size}"
     return identifier
 
 
 def estimated_model_vram_mb(model_identifier: str) -> int:
     identifier = validate_model_identifier(model_identifier)
-    if model_backend(identifier) == "transformers-rnnt":
+    backend = model_backend(identifier)
+    if backend == "transformers-rnnt":
         # 638M FP32 checkpoint is cast to FP16 on CUDA. This budget includes
         # weights plus a conservative single-stream activation/runtime margin.
         return 2304
+    if backend == "crisperwhisper-transformers":
+        size = identifier.split(":", 1)[1].casefold()
+        return {
+            "small": 2048,
+            "medium": 3072,
+            "turbo": 3072,
+            "large": 4096,
+        }[size]
     identifier = identifier.casefold()
     name = Path(identifier).name
     if "distil" in name:

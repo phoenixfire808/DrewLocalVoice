@@ -42,7 +42,7 @@ from drew_local_voice.models import (
 )
 from drew_local_voice.settings import built_in_settings
 from local_voice import (
-    LOCAL_AI_MODEL,
+    OPENROUTER_MODEL,
     AppConfig,
     GPUDeviceInfo,
     choose_runtime_profile_from_inventory,
@@ -97,7 +97,7 @@ class NemotronIsTheDefaultAndSelectableTests(unittest.TestCase):
         # Auxiliary model requests are off and the default name matches the
         # local-only loopback constant declared by local_voice.
         self.assertFalse(config.allow_auxiliary_models)
-        self.assertEqual(config.auxiliary_model_name, LOCAL_AI_MODEL)
+        self.assertEqual(config.auxiliary_model_name, OPENROUTER_MODEL)
 
 
 class WindowsStyleNemotronPathsClassifyAsTransformersRnntTests(unittest.TestCase):
@@ -346,7 +346,7 @@ class AuxiliaryRequestsDefaultDeniedTests(unittest.TestCase):
         self.assertFalse(config.allow_auxiliary_models)
         # The auxiliary model name still resolves to the local-only constant
         # so Resource Use can show what *would* be requested.
-        self.assertEqual(config.auxiliary_model_name, LOCAL_AI_MODEL)
+        self.assertEqual(config.auxiliary_model_name, OPENROUTER_MODEL)
 
     def test_local_voice_app_default_config_denies_auxiliary_requests(self):
         # Build the bare app shell (no Tk) and verify the deny gate.
@@ -369,7 +369,7 @@ class AuxiliaryRequestsDefaultDeniedTests(unittest.TestCase):
     def test_auxiliary_model_name_helper_returns_local_only_constant(self):
         app = local_voice_module.LocalVoiceApp.__new__(local_voice_module.LocalVoiceApp)
         app.config = AppConfig()
-        self.assertEqual(app._auxiliary_model_name(), LOCAL_AI_MODEL)
+        self.assertEqual(app._auxiliary_model_name(), OPENROUTER_MODEL)
 
     def test_explicit_allow_only_via_advanced_setting(self):
         # Sanity: the same loader path that overrides stale values is the only

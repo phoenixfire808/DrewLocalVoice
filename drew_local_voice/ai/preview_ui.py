@@ -23,6 +23,7 @@ class AIPreviewCard:
         on_retry: Callable[[str, str], None],
         on_cancel: Callable[[str], None],
     ) -> None:
+        self.parent = parent
         self.draft = draft
         self.palette = palette
         self.on_stage = on_stage
@@ -188,10 +189,34 @@ class AIPreviewCard:
         return frame, text, heading
 
     def show(self) -> None:
+        self._center_on_parent()
         apply_windows_titlebar_theme(self.window, self.palette)
         self.window.deiconify()
         self.window.lift()
         self.window.focus_force()
+
+    def _center_on_parent(self) -> None:
+        """Place the review card on the same monitor as Control Lab."""
+        try:
+            self.window.update_idletasks()
+            self.parent.update_idletasks()
+            width = max(720, int(self.window.winfo_width()))
+            height = max(560, int(self.window.winfo_height()))
+            parent_width = max(1, int(self.parent.winfo_width()))
+            parent_height = max(1, int(self.parent.winfo_height()))
+            parent_x = int(self.parent.winfo_rootx())
+            parent_y = int(self.parent.winfo_rooty())
+            left = parent_x + (parent_width - width) // 2
+            top = parent_y + (parent_height - height) // 2
+            screen_x = int(self.window.winfo_vrootx())
+            screen_y = int(self.window.winfo_vrooty())
+            screen_width = int(self.window.winfo_vrootwidth())
+            screen_height = int(self.window.winfo_vrootheight())
+            left = max(screen_x + 12, min(left, screen_x + screen_width - width - 12))
+            top = max(screen_y + 12, min(top, screen_y + screen_height - height - 12))
+            self.window.geometry(f"{width}x{height}+{left}+{top}")
+        except tk.TclError:
+            pass
 
     def close(self) -> None:
         if self.window.winfo_exists():

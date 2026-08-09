@@ -343,6 +343,10 @@ class ActionWheelTests(unittest.TestCase):
             self.assertTrue(wheel.window.winfo_exists())
             self.assertEqual(len(wheel.actions), len(DEFAULT_WHEEL_ACTIONS))
             self.assertEqual(len(wheel._slice_ids), len(DEFAULT_WHEEL_ACTIONS))
+            wheel._move_highlight(1)
+            self.assertEqual(wheel._highlight_index, 0)
+            wheel._move_highlight(1)
+            self.assertEqual(wheel._highlight_index, 1)
             # Center is hub — no hit
             self.assertIsNone(wheel.hit_test(wheel.cx, wheel.cy))
             # North ring should hit first default action

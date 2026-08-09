@@ -926,7 +926,7 @@ class ActionWheel:
         self._hint = self.canvas.create_text(
             self.cx,
             self.HEIGHT - 16,
-            text="Click or release on a slice · Esc / right-click closes",
+            text="Arrow keys navigate · Enter selects · Esc closes",
             fill=palette.muted,
             font=("Segoe UI", 8),
             width=self.WIDTH - 24,
@@ -936,6 +936,20 @@ class ActionWheel:
         self.window.bind("<FocusOut>", self._on_focus_out)
         self.window.bind("<Next>", lambda _e: self._set_page(self.page_index + 1))
         self.window.bind("<Prior>", lambda _e: self._set_page(self.page_index - 1))
+        self.window.bind("<Left>", lambda _e: self._move_highlight(-1))
+        self.window.bind("<Up>", lambda _e: self._move_highlight(-1))
+        self.window.bind("<Right>", lambda _e: self._move_highlight(1))
+        self.window.bind("<Down>", lambda _e: self._move_highlight(1))
+        self.window.bind("<Home>", lambda _e: self._set_highlight(0))
+        self.window.bind(
+            "<End>", lambda _e: self._set_highlight(len(self.visible_actions) - 1)
+        )
+        self.window.bind(
+            "<Return>", lambda _e: self._activate_index(self._highlight_index or 0)
+        )
+        self.window.bind(
+            "<space>", lambda _e: self._activate_index(self._highlight_index or 0)
+        )
         self.canvas.bind("<Motion>", self._on_motion)
         self.canvas.bind("<ButtonPress-1>", self._on_press)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
@@ -1078,7 +1092,7 @@ class ActionWheel:
             if 0 <= index < len(self.visible_actions):
                 self._set_hint(self.visible_actions[index].description)
         else:
-            self._set_hint("Click or release on a slice · Esc / right-click closes")
+            self._set_hint("Arrow keys navigate · Enter selects · Esc closes")
 
     def hit_test(self, x: float, y: float) -> int | None:
         return hit_test_pie(
@@ -1094,6 +1108,15 @@ class ActionWheel:
     def _on_motion(self, event) -> None:
         idx = self.hit_test(event.x, event.y)
         self._set_highlight(idx)
+
+    def _move_highlight(self, delta: int) -> None:
+        """Move the keyboard focus around the current radial page."""
+        count = len(self.visible_actions)
+        if not count:
+            return
+        current = self._highlight_index
+        next_index = 0 if current is None else (current + int(delta)) % count
+        self._set_highlight(next_index)
 
     def _on_leave(self, _event=None) -> None:
         if not self._pointer_down:
@@ -1155,7 +1178,7 @@ class ActionWheel:
             pass
         self._set_hint(
             f"Page {self.page_index + 1}/{self.page_count} · "
-            "Click or release on a slice · Esc / right-click closes"
+            "Arrow keys navigate · Enter selects · Esc closes"
         )
 
     def _set_hint(self, text: str) -> None:
@@ -1190,17 +1213,31 @@ class ActionWheel:
         left = int(x) - self.WIDTH // 2
         top = int(y) - self.HEIGHT // 2
         try:
+            # Use Tk's virtual desktop bounds so a caret on a secondary
+            # monitor does not get clamped back onto the primary display.
+            vx = int(self.window.winfo_vrootx())
+            vy = int(self.window.winfo_vrooty())
+            vw = int(self.window.winfo_vrootwidth())
+            vh = int(self.window.winfo_vrootheight())
+            if vw <= self.WIDTH + 16 or vh <= self.HEIGHT + 16:
+                raise tk.TclError("virtual desktop bounds unavailable")
+            left = max(vx + 8, min(left, vx + vw - self.WIDTH - 8))
+            top = max(vy + 8, min(top, vy + vh - self.HEIGHT - 8))
+        except tk.TclError:
             sw = int(self.window.winfo_screenwidth())
             sh = int(self.window.winfo_screenheight())
             left = max(8, min(left, sw - self.WIDTH - 8))
             top = max(8, min(top, sh - self.HEIGHT - 8))
-        except tk.TclError:
-            pass
         self.window.geometry(f"{self.WIDTH}x{self.HEIGHT}+{left}+{top}")
         apply_windows_titlebar_theme(self.window, self.palette)
         self.window.deiconify()
         self.window.lift()
         try:
+            # Keep pointer/keyboard events routed to the borderless wheel.
+            # Without an explicit grab, Windows can leave focus on the target
+            # editor; the FocusOut handler then destroys the wheel before a
+            # wedge release reaches _on_release.
+            self.window.grab_set()
             self.window.focus_force()
         except tk.TclError:
             pass
@@ -1211,6 +1248,10 @@ class ActionWheel:
         self._dead = True
         try:
             if self.window.winfo_exists():
+                try:
+                    self.window.grab_release()
+                except tk.TclError:
+                    pass
                 self.window.withdraw()
                 self.window.destroy()
         except tk.TclError:

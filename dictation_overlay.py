@@ -307,6 +307,9 @@ class DictationOverlay:
     OPACITY = 0.97
     BRAND_NAME = "GLITCH FACTOR"
     BRAND_SUBTITLE = "GLITCHSCRIBE // PRIVATE AI"
+    # Pulse animation (purely visual) — periods in ms.
+    PULSE_TICK_MS = 700
+    PULSE_FADE_MS = 220
 
     def __init__(
         self,
@@ -331,6 +334,15 @@ class DictationOverlay:
         self._drag_origin: Optional[tuple[int, int, int, int]] = None
         self._resize_origin: Optional[tuple[int, int, int, int]] = None
         self._recording = False
+        # Pulse animation bookkeeping. We never start the cycle during __init__
+        # so headless tests don't schedule Tk timers; callers (or update())
+        # flip the cycle on.
+        self._pulse_after_id: Optional[str] = None
+        self._pulse_phase: int = 0
+        self._pulse_colors: tuple[str, str] = (
+            self.palette.success,
+            self.palette.accent_soft,
+        )
         self.window = tk.Toplevel(root)
         self.window.withdraw()
         self.window.overrideredirect(True)
@@ -630,10 +642,18 @@ class DictationOverlay:
     def _apply_no_activate_style(self) -> None:
         if os.name != "nt":
             return
+        # Defensive: test doubles in some modules (e.g. dictation_features)
+        # construct ``DictationOverlay`` subclasses without a Tk ``window``;
+        # we silently no-op in that case rather than crashing.
+        if not hasattr(self, "window"):
+            return
+        try:
+            hwnd = self._native_hwnd()
+        except (tk.TclError, AttributeError):
+            return
         GWL_EXSTYLE = -20
         WS_EX_TOOLWINDOW = 0x00000080
         WS_EX_NOACTIVATE = 0x08000000
-        hwnd = self._native_hwnd()
         style = int(ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
         ctypes.windll.user32.SetWindowLongW(
             hwnd,
@@ -705,6 +725,7 @@ class DictationOverlay:
         self.status_dot.configure(fg=self.palette.success)
         self.action_control.configure(text="●", fg=self.palette.success)
         self.set_meter(0)
+        self._stop_pulse()
         self._show_at_saved_or_default()
 
     def show(
@@ -723,6 +744,10 @@ class DictationOverlay:
         # Caret-adjacent recognition belongs to StreamingBubble. The main
         # control remains at its persisted position for the entire session.
         self._show_at_saved_or_default(target_window)
+        # Idempotent: reapply no-activate style on every show in case Explorer
+        # restarted (WS_EX_NOACTIVATE is reset when the taskbar is recreated).
+        self._apply_no_activate_style()
+        self._start_pulse()
 
     def update_partial(
         self,
@@ -745,21 +770,99 @@ class DictationOverlay:
     def finalizing(self) -> None:
         self.state_var.set("FINALIZING")
         self.action_control.configure(text="…", fg=self.palette.warning)
+        # Stop pulsing while we commit the final transcript — keeps the
+        # indicator calm and signals "I'm not listening anymore".
+        self._stop_pulse()
 
     def error(self, message: str) -> None:
         self.state_var.set("PAUSED")
         self.text_var.set(compact_overlay_text(message))
         self.status_dot.configure(fg=self.palette.warning)
         self.action_control.configure(text="●", fg=self.palette.warning)
+        self._stop_pulse()
 
     def hide(self) -> None:
+        self._stop_pulse()
         self.window.withdraw()
 
     def destroy(self) -> None:
+        self._stop_pulse()
         try:
             self.window.destroy()
         except tk.TclError:
             pass
+
+    # ---------------------------------------------------------------- Pulse
+    def _start_pulse(self) -> None:
+        """Begin a gentle pulse on the status dot while recording."""
+        if getattr(self, "_pulse_after_id", None) is not None:
+            return  # already running
+        window = getattr(self, "window", None)
+        if window is None:
+            return
+        # We only schedule if Tk is alive (after() raises if window is gone).
+        try:
+            self._pulse_phase = 0
+            self._pulse_after_id = window.after(
+                self.PULSE_TICK_MS, self._pulse_step
+            )
+        except tk.TclError:
+            self._pulse_after_id = None
+
+    def _stop_pulse(self) -> None:
+        if self._pulse_after_id is None:
+            return
+        try:
+            self.window.after_cancel(self._pulse_after_id)
+        except tk.TclError:
+            pass
+        self._pulse_after_id = None
+        self._pulse_phase = 0
+        # Restore solid dot color when we stop pulsing.
+        try:
+            color = self.palette.danger if self._recording else self.palette.success
+            self.status_dot.configure(fg=color)
+        except tk.TclError:
+            pass
+
+    def _pulse_step(self) -> None:
+        """One tick of the pulse: swap dot color, schedule next."""
+        self._pulse_after_id = None
+        if not self._recording:
+            return  # guard against stale tick after stop_pulse
+        try:
+            a, b = self._pulse_colors
+            new_color = a if (self._pulse_phase % 2 == 0) else b
+            self.status_dot.configure(fg=new_color)
+            self._pulse_phase += 1
+            self._pulse_after_id = self.window.after(
+                self.PULSE_TICK_MS, self._pulse_step
+            )
+        except tk.TclError:
+            # Window was destroyed mid-pulse; bail.
+            self._pulse_after_id = None
+
+    # ----------------------------------------------------- Keyboard hooks
+    def bind_keyboard_shortcuts(self, root: Optional[tk.Misc] = None) -> None:
+        """Wire accelerators to the three controls.
+
+        Bindings target the bubble window directly so they only fire when it
+        (or a child) has focus — we never steal global focus, so other apps
+        remain fully interactive. ``root`` may be supplied if the caller wants
+        the shortcuts available from the parent Tk as well.
+
+        Keys:
+          ``h``  — hide the bubble
+          ``s``  — open settings
+          ``Esc`` — hide (mirrors the universal "close" gesture)
+        """
+        targets: list[tk.Misc] = [self.window]
+        if root is not None and root is not self.window:
+            targets.append(root)
+        for target in targets:
+            target.bind("<KeyPress-h>", lambda _e: self.hide(), add="+")
+            target.bind("<KeyPress-s>", lambda _e: self._open_settings(), add="+")
+            target.bind("<Escape>", lambda _e: self.hide(), add="+")
 
 
 class StreamingBubble:
@@ -900,6 +1003,15 @@ class StreamingBubble:
 
     def _apply_no_activate_style(self) -> None:
         if os.name != "nt":
+            return
+        # Defensive: test doubles in some modules (e.g. dictation_features)
+        # construct ``DictationOverlay`` subclasses without a Tk ``window``;
+        # we silently no-op in that case rather than crashing.
+        if not hasattr(self, "window"):
+            return
+        try:
+            hwnd = self._native_hwnd()
+        except (tk.TclError, AttributeError):
             return
         GWL_EXSTYLE = -20
         WS_EX_TOOLWINDOW = 0x00000080

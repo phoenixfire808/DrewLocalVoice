@@ -316,6 +316,40 @@ class StreamingDictationTests(unittest.TestCase):
         self.assertEqual(app.session_live_payload, "")
         send.assert_not_called()
 
+    def test_transient_status_does_not_rebuild_control_lab_state(self):
+        updates = []
+
+        class Value:
+            def set(self, value):
+                updates.append(value)
+
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        app.status_var = Value()
+        app._status_kind = "recording"
+        app._refresh_control_lab_state = unittest.mock.Mock()
+        app.status_label = SimpleNamespace(configure=unittest.mock.Mock())
+        app.tray_icon = None
+
+        app._set_transient_status("Recording locally… 1.0s", "recording")
+
+        self.assertEqual(updates, ["Recording locally… 1.0s"])
+        app._refresh_control_lab_state.assert_not_called()
+        app.status_label.configure.assert_not_called()
+
+    def test_partial_runtime_events_are_throttled_without_transcript_content(self):
+        app = LocalVoiceApp.__new__(LocalVoiceApp)
+        with patch("local_voice.time.monotonic", side_effect=(100.0, 100.2, 101.2)) as clock:
+            with patch("local_voice.append_runtime_event") as record:
+                app._record_partial_runtime_event("hello", 41, 3, 2)
+                app._record_partial_runtime_event("hello again", 41, 8, 4)
+                app._record_partial_runtime_event("hello again", 41, 8, 4)
+
+        self.assertEqual(clock.call_count, 3)
+        self.assertEqual(record.call_count, 2)
+        self.assertNotIn("text", record.call_args.kwargs)
+        self.assertNotIn("transcript", record.call_args.kwargs)
+        self.assertEqual(record.call_args.kwargs["text_chars"], 8)
+
     def test_meter_tick_routes_detected_silence_through_normal_stop_path(self):
         events = []
 

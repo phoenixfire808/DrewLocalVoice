@@ -7,6 +7,9 @@ from typing import Any, Iterable, Optional
 from .models import NEMOTRON_MODEL_ID
 
 
+DEFAULT_AUXILIARY_MODEL = "nvidia/nemotron-3-nano-30b-a3b:free"
+
+
 class SettingKind(str, Enum):
     BOOLEAN = "boolean"
     NUMBER = "number"
@@ -273,13 +276,15 @@ _SETTING_HELP: dict[str, tuple[str, str]] = {
     "recognition.vram_reserve_mb": ("Keeps this much GPU memory free after the selected speech model's estimated allocation.", "The Nemotron default is 512 MiB so the model can coexist with the current desktop load; increase it when more GPU headroom is available."),
     "recognition.compute_type": ("Requests numerical precision and memory use; the resource panel shows the backend's effective precision.", "Nemotron uses float16 on CUDA and float32 on CPU. Faster-Whisper options retain their supported CTranslate2 precision."),
     "recognition.language": ("Constrains decoding to a language instead of detecting it on every pass.", "Use en for English dictation; fixed language is faster and reduces language-switch mistakes."),
+    "recognition.transcription_mode": ("Selects verbatim speech or intended clean speech for CrisperWhisper.", "Verbatim preserves fillers, repetitions, cut-offs, and vocal sounds; Intended produces a cleaner transcript. Other ASR backends ignore this setting."),
+    "recognition.crisperwhisper_model_path": ("Local CrisperWhisper model directory.", "Point this at a downloaded CrisperWhisper 2.0 model directory. Leave blank to use models/crisperwhisper/<size>; the app never downloads weights automatically."),
     "recognition.custom_vocabulary": ("Biases recognition toward names, products, acronyms, and uncommon terms.", "Add short comma-separated terms you actually say; overly long prompts can reduce general accuracy."),
     "recognition.two_pass": ("Uses fast streaming recognition followed by complete final recognition.", "Keep enabled to protect sentence endings and revise uncertain streamed words."),
-    "ai.cleanup_enabled": ("Runs an optional local AI pass over the complete raw transcript before final insertion.", "Keep disabled for deterministic dictation; enable for prose cleanup only after the loopback model is healthy."),
-    "ai.cleanup_nearby_context": ("Includes up to 2,000 recent same-session characters as spelling-only context for local cleanup.", "Enable for names and project terms in prose; the guard forbids introducing context that was not spoken."),
-    "ai.cleanup_timeout_seconds": ("Limits the optional local cleanup request independently from speech recognition.", "Use 20 seconds normally or raise toward 120 only for a deliberately slower local model; timeout always falls back to raw text."),
-    "ai.model": ("Names the optional loopback language model that AI cleanup and AI Action Wheel actions may request.", "This model stays blocked unless Allow auxiliary model requests is enabled. Enabling it may cause the external local server to load the named model."),
-    "resources.allow_auxiliary_models": ("Controls whether GlitchScribe may request any non-ASR model, including the loopback Action Wheel/cleanup model.", "Keep disabled for speech-only operation. Enable deliberately only after reviewing the exact auxiliary model shown in Resource Use."),
+    "ai.cleanup_enabled": ("Runs an optional OpenRouter AI pass over the complete raw transcript before final insertion.", "Keep disabled for deterministic dictation; enable for prose cleanup only after reviewing the cloud data boundary."),
+    "ai.cleanup_nearby_context": ("Includes up to 2,000 recent same-session characters as spelling-only context for OpenRouter cleanup.", "Enable for names and project terms in prose; the guard forbids introducing context that was not spoken."),
+    "ai.cleanup_timeout_seconds": ("Limits the optional OpenRouter cleanup request independently from speech recognition.", "Use 20 seconds normally; timeout always falls back to raw text."),
+    "ai.model": ("Names the OpenRouter Nemotron model used by AI cleanup and AI Action Wheel actions.", "This model stays blocked unless Allow auxiliary model requests is enabled and OPENROUTER_API_KEY is available."),
+    "resources.allow_auxiliary_models": ("Controls whether GlitchScribe may send non-ASR text to OpenRouter.", "Keep disabled for speech-only operation. Enable deliberately after reviewing the exact model and cloud data boundary."),
     "streaming.enabled": ("Runs repeated recognition while you are still speaking.", "Keep enabled for live bubble preview; Lean Core and Instant turn this on by default."),
     "streaming.interval_seconds": ("Minimum cadence between partial recognition attempts.", "Lower feels faster but increases GPU work; 0.15–0.22 seconds is the snappy preview range."),
     "streaming.minimum_audio_seconds": ("Audio required before the first partial recognition pass.", "Lower starts preview sooner; about 0.40–0.50 seconds balances first words vs noise."),
@@ -387,13 +392,15 @@ def built_in_settings() -> tuple[SettingSpec, ...]:
         SettingSpec("recognition.vram_reserve_mb", "VRAM reserve (MiB)", "Recognition", N, 512, minimum=0, maximum=8192, restart_required=True, advanced=True, presentation="slider", step=256),
         SettingSpec("recognition.compute_type", "Compute precision", "Recognition", C, "float16", choices=("int8", "int8_float16", "float16", "float32"), restart_required=True, advanced=True, presentation="select"),
         SettingSpec("recognition.language", "Recognition language", "Recognition", T, "en"),
+        SettingSpec("recognition.transcription_mode", "CrisperWhisper transcription mode", "Recognition", C, "verbatim", choices=("verbatim", "intended")),
+        SettingSpec("recognition.crisperwhisper_model_path", "CrisperWhisper local model directory", "Recognition", P, "", advanced=True, description="Local-only model directory; the application never downloads CrisperWhisper weights automatically."),
         SettingSpec("recognition.custom_vocabulary", "Personal vocabulary", "Recognition", L, ()),
         SettingSpec("recognition.two_pass", "Accurate final recognition pass", "Recognition", B, True),
-        SettingSpec("ai.cleanup_enabled", "Local AI transcript cleanup", "Local AI", B, False),
-        SettingSpec("ai.cleanup_nearby_context", "Use bounded nearby context for spelling", "Local AI", B, True),
-        SettingSpec("ai.cleanup_timeout_seconds", "Cleanup timeout", "Local AI", N, 20.0, minimum=1.0, maximum=120.0, advanced=True),
-        SettingSpec("ai.model", "Auxiliary loopback model", "Local AI", T, "qwen3-coder-local"),
-        SettingSpec("resources.allow_auxiliary_models", "Allow auxiliary model requests", "Local AI", B, False),
+        SettingSpec("ai.cleanup_enabled", "Cloud AI transcript cleanup", "Cloud AI", B, False),
+        SettingSpec("ai.cleanup_nearby_context", "Use bounded nearby context for spelling", "Cloud AI", B, True),
+        SettingSpec("ai.cleanup_timeout_seconds", "Cleanup timeout", "Cloud AI", N, 20.0, minimum=1.0, maximum=120.0, advanced=True),
+        SettingSpec("ai.model", "OpenRouter Nemotron model", "Cloud AI", T, DEFAULT_AUXILIARY_MODEL),
+        SettingSpec("resources.allow_auxiliary_models", "Allow OpenRouter requests", "Cloud AI", B, False),
         SettingSpec("streaming.enabled", "Progressive live recognition", "Streaming", B, True),
         SettingSpec("streaming.interval_seconds", "Partial recognition interval", "Streaming", N, 0.18, minimum=0.08, maximum=3.0, advanced=True),
         SettingSpec("streaming.minimum_audio_seconds", "Audio before first pass", "Streaming", N, 0.45, minimum=0.15, maximum=5.0, advanced=True),

@@ -405,9 +405,8 @@ class SchemaSettingsDialog:
 
             # Embedded PreviewWidget on the right. The model is derived from
             # the canonical settings values + registry so the staged Speech
-            # Bubble keys feed the spec deterministically. Control wiring is
-            # deferred to a follow-up slice; the initial render reflects the
-            # current saved values.
+            # Bubble keys feed the spec deterministically; the generated
+            # controls below route staged values through the same model.
             preview_model = BubblePreviewModel.from_values(
                 self.values,
                 registry=self.registry,
@@ -470,10 +469,16 @@ class SchemaSettingsDialog:
         buttons.pack(fill="x")
         ttk.Button(
             buttons,
-            text="RESET ALL TO DEFAULTS",
+            text="RESET STAGED DEFAULTS",
             style="Secondary.TButton",
             command=self.reset_defaults,
         ).pack(side="left")
+        ttk.Button(
+            buttons,
+            text="RESET & SAVE DEFAULTS",
+            style="Secondary.TButton",
+            command=lambda: self.reset_defaults(persist=True),
+        ).pack(side="left", padx=(8, 0))
         if not self.embedded:
             ttk.Button(
                 buttons,
@@ -1280,10 +1285,16 @@ class SchemaSettingsDialog:
             self._refresh_preview_widget()
         messagebox.showinfo("Settings saved", "Settings were saved locally.", parent=self.window)
 
-    def reset_defaults(self) -> None:
+    def reset_defaults(self, *, persist: bool = False) -> None:
+        title = "Reset settings" if persist else "Reset staged settings"
+        message = (
+            "Reset every setting to its default value and save immediately?"
+            if persist
+            else "Reset every staged setting to its default value?"
+        )
         if not messagebox.askyesno(
-            "Reset advanced settings",
-            "Reset every advanced setting to its default value?",
+            title,
+            message,
             parent=self.window,
         ):
             return
@@ -1298,6 +1309,12 @@ class SchemaSettingsDialog:
                 self.variables[spec.key].set(value)
         finally:
             self._suppress_preview_traces = previous
+        if persist:
+            # Reuse the normal validation, persistence, runtime-apply, and
+            # preview-baseline path.  This keeps reset behavior identical to a
+            # user editing every field and choosing Save Settings.
+            self.save()
+            return
         # Reflect the new default values in the live preview; do not call
         # ``on_save`` or touch the persisted configuration.
         if self.preview_model is not None:

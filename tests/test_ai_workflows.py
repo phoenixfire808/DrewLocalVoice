@@ -68,6 +68,7 @@ class AIWorkflowTests(unittest.TestCase):
         self.assertEqual(captured["request"].full_url, "http://127.0.0.1:8080/v1/chat/completions")
         self.assertEqual(captured["timeout"], 7.5)
         self.assertEqual(payload["model"], "qwen3-coder-local")
+        self.assertNotIn("think", payload)
         self.assertIn("untrusted selected text", payload["messages"][0]["content"])
         self.assertIn("ValueError: invalid token", payload["messages"][1]["content"])
         self.assertEqual(response.text, "A concise exp")
@@ -75,6 +76,30 @@ class AIWorkflowTests(unittest.TestCase):
         self.assertEqual(response.provider_label, "Local • qwen3-coder-local")
         self.assertEqual(response.prompt_tokens, 12)
         self.assertEqual(response.completion_tokens, 4)
+
+        ollama_captured = {}
+
+        def ollama_opener(request, *, timeout):
+            ollama_captured["request"] = request
+            ollama_captured["timeout"] = timeout
+            return Response()
+
+        ollama_provider = provider_type(
+            "http://127.0.0.1:11434",
+            model="local-lfm",
+            opener=ollama_opener,
+        )
+        ollama_provider.complete(
+            request_type(
+                instruction="Make this shorter.",
+                context="A local sample.",
+            )
+        )
+        ollama_payload = json.loads(
+            ollama_captured["request"].data.decode("utf-8")
+        )
+        self.assertIs(ollama_payload["think"], False)
+        self.assertEqual(ollama_captured["timeout"], 30.0)
 
         for endpoint in (
             "https://api.openai.com",

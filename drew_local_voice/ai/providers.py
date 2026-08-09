@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -211,6 +212,14 @@ def _validate_loopback_endpoint(endpoint: str) -> str:
     return str(endpoint).strip().rstrip("/")
 
 
+def _is_ollama_endpoint(endpoint: str) -> bool:
+    """Return whether an origin is the conventional local Ollama service."""
+    try:
+        return urlparse(endpoint).port == 11434
+    except ValueError:
+        return False
+
+
 class LocalOpenAIProvider:
     """Read-only generation through one explicitly loopback OpenAI-compatible origin."""
 
@@ -230,10 +239,62 @@ class LocalOpenAIProvider:
         self.timeout_seconds = max(1.0, min(float(timeout_seconds), 120.0))
         self._opener = opener or build_opener(_NoRedirect()).open
         self.cooldown = cooldown or ProviderCooldownController(self.model)
+        self.extra_headers: dict[str, str] = {}
 
     @property
     def label(self) -> str:
         return f"Local • {self.model}"
+
+    def list_models(self, *, timeout_seconds: float = 5.0) -> tuple[str, ...]:
+        """Return model IDs advertised by the same loopback server.
+
+        Discovery is intentionally separate from generation so the Control Lab
+        can prove endpoint/model availability before spending tokens on a
+        transformation.  It never downloads, loads, or mutates a model.
+        """
+        timeout = max(1.0, min(float(timeout_seconds), 15.0))
+        http_request = Request(
+            f"{self.endpoint}/v1/models",
+            headers={"Accept": "application/json", **self.extra_headers},
+            method="GET",
+        )
+        try:
+            response = self._opener(http_request, timeout=timeout)
+            with response:
+                raw = response.read(1_000_001)
+        except HTTPError as exc:
+            raise ProviderError(
+                f"Local AI model discovery failed: HTTP {int(exc.code)}"
+            ) from exc
+        except (URLError, OSError, TimeoutError) as exc:
+            if isinstance(exc, TimeoutError) or isinstance(
+                getattr(exc, "reason", None), TimeoutError
+            ):
+                raise ProviderTimeout(
+                    f"Local AI model discovery timed out after {timeout:g} seconds"
+                ) from exc
+            raise ProviderError(
+                f"Local AI model discovery failed: {type(exc).__name__}"
+            ) from exc
+        if len(raw) > 1_000_000:
+            raise ProviderError("Local AI model discovery response was too large")
+        try:
+            decoded = json.loads(raw.decode("utf-8"))
+            entries = decoded["data"]
+            if not isinstance(entries, list):
+                raise TypeError("data is not a list")
+            models = tuple(
+                dict.fromkeys(
+                    str(entry["id"]).strip()
+                    for entry in entries
+                    if isinstance(entry, dict) and str(entry.get("id", "")).strip()
+                )
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+            raise ProviderError("Local AI model discovery returned invalid data") from exc
+        if not models:
+            raise ProviderError("Local AI server advertised no models")
+        return models
 
     def complete(
         self,
@@ -271,10 +332,17 @@ class LocalOpenAIProvider:
             "max_tokens": 1_024,
             "stream": False,
         }
+        # Ollama's current OpenAI-compatible surface accepts the native
+        # ``think`` switch.  Disable it for short UI transformations so the
+        # preview card receives the requested replacement instead of hidden
+        # reasoning text or a long-running analysis response.  Leave other
+        # loopback servers untouched for compatibility.
+        if _is_ollama_endpoint(self.endpoint):
+            payload["think"] = False
         http_request = Request(
             f"{self.endpoint}/v1/chat/completions",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **self.extra_headers},
             method="POST",
         )
         request_timeout = (
@@ -345,6 +413,60 @@ class LocalOpenAIProvider:
             prompt_tokens=_optional_int(usage.get("prompt_tokens")),
             completion_tokens=_optional_int(usage.get("completion_tokens")),
         )
+
+
+def _validate_openrouter_endpoint(endpoint: str) -> tuple[str, str]:
+    """Validate and normalize the public OpenRouter API base URL."""
+    rendered = str(endpoint).strip().rstrip("/")
+    parsed = urlparse(rendered)
+    if parsed.scheme != "https" or parsed.hostname != "openrouter.ai":
+        raise ValueError("OpenRouter endpoint must be https://openrouter.ai/api/v1")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("OpenRouter endpoint cannot contain credentials, query, or fragment")
+    if parsed.path != "/api/v1":
+        raise ValueError("OpenRouter endpoint must be https://openrouter.ai/api/v1")
+    # LocalOpenAIProvider appends /v1 to its internal endpoint.
+    return f"{parsed.scheme}://{parsed.netloc}/api", rendered
+
+
+class OpenRouterProvider(LocalOpenAIProvider):
+    """Authenticated OpenRouter adapter using the shared AI provider contract."""
+
+    def __init__(
+        self,
+        endpoint: str = "https://openrouter.ai/api/v1",
+        *,
+        api_key: Optional[str] = None,
+        model: str,
+        timeout_seconds: float = 30.0,
+        opener: Optional[Callable] = None,
+        cooldown: Optional[ProviderCooldownController] = None,
+        app_referer: str = "https://drewlocalvoice.local",
+        app_title: str = "GlitchScribe",
+    ) -> None:
+        internal_endpoint, public_endpoint = _validate_openrouter_endpoint(endpoint)
+        key = str(api_key or os.environ.get("OPENROUTER_API_KEY", "")).strip()
+        if not key:
+            raise ValueError(
+                "OpenRouter API key is missing; set OPENROUTER_API_KEY without logging it"
+            )
+        self.endpoint = internal_endpoint
+        self.public_endpoint = public_endpoint
+        self.model = str(model).strip()
+        if not self.model or len(self.model) > 200:
+            raise ValueError("OpenRouter model identifier is invalid")
+        self.timeout_seconds = max(1.0, min(float(timeout_seconds), 120.0))
+        self._opener = opener or build_opener(_NoRedirect()).open
+        self.cooldown = cooldown or ProviderCooldownController(self.model)
+        self.extra_headers = {
+            "Authorization": f"Bearer {key}",
+            "HTTP-Referer": str(app_referer).strip(),
+            "X-Title": str(app_title).strip(),
+        }
+
+    @property
+    def label(self) -> str:
+        return f"OpenRouter • {self.model}"
 
 
 def _optional_int(value) -> Optional[int]:

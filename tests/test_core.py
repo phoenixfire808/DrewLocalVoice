@@ -1439,6 +1439,25 @@ class CoreTests(unittest.TestCase):
         np.testing.assert_array_equal(second, first)
         self.assertIsNot(first, second)
 
+    def test_audio_recorder_incremental_downsample_keeps_samples_across_chunk_boundaries(self):
+        recorder = AudioRecorder(
+            device_index=0,
+            sample_rate=16_000,
+            capture_rate=48_000,
+        )
+        first = np.arange(2_999, dtype=np.float32).reshape(-1, 1)
+        second = np.arange(2_999, 6_002, dtype=np.float32).reshape(-1, 1)
+
+        recorder._callback(first, len(first), None, None)
+        first_snapshot = recorder.snapshot()
+        recorder._callback(second, len(second), None, None)
+        second_snapshot = recorder.snapshot()
+
+        expected = np.arange(6_000, dtype=np.float32).reshape(-1, 3).mean(axis=1)
+        self.assertEqual(first_snapshot.size, 999)
+        self.assertEqual(second_snapshot.size, 2_000)
+        np.testing.assert_allclose(second_snapshot, expected)
+
     def test_backend_transcribes_raw_float32_audio_with_profile(self):
         calls = []
 

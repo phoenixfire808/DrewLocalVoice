@@ -497,3 +497,73 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> tuple[bool, bool, bo
             want_selftest = True
             want_doctor = True
     return want_doctor, want_selftest, want_doctor or want_selftest
+
+
+# Valid choices for the CLI overrides below. Kept in lock-step with the values
+# already exposed in ``settings.py`` / ``dictation_overlay.py`` so we never
+# accept an unknown style at the command line.
+_VALID_BUBBLE_STYLES = {
+    "minimal",
+    "glitch_glass",
+    "neon_edge",
+    "high_contrast",
+}
+_VALID_THEMES = {"dark", "light", "system"}
+_VALID_ACCENTS = {"violet", "cyan", "blue", "emerald", "rose"}
+
+
+def parse_cli_overrides(
+    argv: Optional[Sequence[str]] = None,
+) -> dict[str, str]:
+    """Return a dict of UI overrides parsed from ``argv``.
+
+    Supported flags (all optional, all safe to ignore if absent):
+
+      ``--bubble-style <name>``  — one of ``minimal`` / ``glitch_glass`` /
+                                   ``neon_edge`` / ``high_contrast``.
+      ``--theme <name>``         — one of ``dark`` / ``light`` / ``system``.
+      ``--accent <name>``        — one of ``violet`` / ``cyan`` / ``blue`` /
+                                   ``emerald`` / ``rose``.
+      ``--opacity <0..1>``       — bubble opacity as a float in [0, 1].
+
+    Unknown values are silently dropped (caller falls back to saved settings).
+    The returned dict uses settings-key names (``ui.bubble_visual_style``,
+    ``ui.theme``, ``ui.accent_color``, ``ui.bubble_opacity``) so it can be
+    applied directly to a ``SettingsRegistry``.
+    """
+    args = list(sys.argv[1:] if argv is None else argv)
+    overrides: dict[str, str] = {}
+    index = 0
+    while index < len(args):
+        raw = args[index]
+        flag = str(raw).strip().casefold()
+        if flag == "--bubble-style" and index + 1 < len(args):
+            value = str(args[index + 1]).strip().casefold()
+            if value in _VALID_BUBBLE_STYLES:
+                overrides["ui.bubble_visual_style"] = value
+            index += 2
+            continue
+        if flag == "--theme" and index + 1 < len(args):
+            value = str(args[index + 1]).strip().casefold()
+            if value in _VALID_THEMES:
+                overrides["ui.theme"] = value
+            index += 2
+            continue
+        if flag == "--accent" and index + 1 < len(args):
+            value = str(args[index + 1]).strip().casefold()
+            if value in _VALID_ACCENTS:
+                overrides["ui.accent_color"] = value
+            index += 2
+            continue
+        if flag == "--opacity" and index + 1 < len(args):
+            try:
+                parsed = float(str(args[index + 1]).strip())
+            except (TypeError, ValueError):
+                index += 2
+                continue
+            if 0.0 <= parsed <= 1.0:
+                overrides["ui.bubble_opacity"] = f"{parsed:.3f}"
+            index += 2
+            continue
+        index += 1
+    return overrides
