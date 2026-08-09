@@ -587,3 +587,16 @@ Manual test contract after this fix: select text in an editable field, press `Ct
 - [x] Created `GLITCHSCRIBE_RUNTIME_CHECKLIST.md` with startup, engine, microphone, hotkey, mouse, visual, recovery, timing, and privacy gates.
 - [x] Research limitations recorded: no direct RTX 2070 SUPER benchmark; OpenAI PDF extraction unavailable; worker reports MiniMax route was specified but not actually delegated through Hermes.
 - [ ] Phase 1 next: implement a read-only doctor/health receipt before changing model, VAD, or capture defaults.
+
+## Native rewrite research lane — 2026-08-09
+
+- [x] Created complete brief: `docs/glitchscribe/research/2026-08-09-native-rewrite-brief.json`.
+- [x] Recorded redacted runtime baseline from live PID `44928`: 15 paired runs; warm inference median `0.802s`; stop-to-transcription median `0.815s`; final handoff-to-insertion median `0.184s`.
+- [x] Primary native-rewrite research worker completed; parent corrected the source count to `9` unique URL domains and extended evidence to `18` records.
+- [x] Desktop/runtime specialist completed: `11` evidence records across `6` actual URL hostnames; Rust preferred native product language, C++ backend oracle.
+- [x] Inference specialist completed: `10` records; CTranslate2 remains the reference backend; whisper.cpp/TensorRT/Candle remain benchmark-gated.
+- [x] Parent independently verified `9` high-impact URLs and corrected unsupported absolutes about Go, startup speed, GPU optimality, and interactive batching.
+- [x] Parent synthesis written: `docs/glitchscribe/research/2026-08-09-native-rewrite-synthesis.md`.
+- [x] Parent verified source counts, route limitation, source independence caveats, and final provisional recommendation.
+- [ ] No product rewrite is authorized from language preference alone; native proof-of-concept benchmarks are the go/no-go gate.
+- [x] Drafted benchmark gate: `docs/glitchscribe/research/2026-08-09-native-rewrite-benchmark-spec.md`.

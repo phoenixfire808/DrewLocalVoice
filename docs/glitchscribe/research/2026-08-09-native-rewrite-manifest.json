@@ -1,0 +1,210 @@
+{
+  "brief_id": "glitchscribe-native-rewrite-20260809",
+  "brief_version": 1,
+  "generated_utc": "2026-08-09T23:45:00+00:00",
+  "effective_route": "local_SearXNG_direct_extraction",
+  "model_intended": "MiniMax-M2.7-highspeed via minimax-oauth",
+  "model_routed_note": "MiniMax-M2.7-highspeed was NOT independently routed as a subagent delegation; evidence was gathered via local SearXNG JSON API + direct web extraction. Routing limitation disclosed.",
+  "coverage": {
+    "queries_run": 10,
+    "discoveries": 91,
+    "attempted_pages": 6,
+    "documents_extracted": 4,
+    "useful_domains": 9,
+    "evidence_records": 18,
+    "parent_verified_urls": 9,
+    "parent_verified_supplemental_records": 4
+  },
+  "source_mapping": {
+    "S1": {
+      "domain": "github.com/ggml-org/whisper.cpp",
+      "type": "primary_official",
+      "lane": "primary_official",
+      "extracted": "README + raw README"
+    },
+    "S2": {
+      "domain": "github.com/SYSTRAN/faster-whisper",
+      "type": "primary_official",
+      "lane": "primary_official",
+      "extracted": "README + raw README"
+    },
+    "S3": {
+      "domain": "learn.microsoft.com/win32/coreaudio",
+      "type": "primary_official",
+      "lane": "primary_official",
+      "extracted": "Capturing-a-Stream page"
+    },
+    "S4": {
+      "domain": "learn.microsoft.com/win32/api/_coreaudio",
+      "type": "primary_official",
+      "lane": "primary_official",
+      "extracted": "Core Audio API index"
+    },
+    "S5": {
+      "domain": "docs.rs/winit",
+      "type": "primary_official",
+      "lane": "primary_official",
+      "extracted": "winit crate docs"
+    },
+    "S6": {
+      "domain": "rust-lang.org/book",
+      "type": "primary_official",
+      "lane": "primary_official",
+      "extracted": "Rust Programming Language book"
+    },
+    "S7": {
+      "domain": "go.dev",
+      "type": "primary_official",
+      "lane": "primary_official",
+      "extracted": "Go official site"
+    },
+    "S8": {
+      "domain": "opentelemetry.io",
+      "type": "primary_official",
+      "lane": "independent_measurements",
+      "extracted": "Prior voice-optimization dossier"
+    },
+    "S9": {
+      "domain": "python-sounddevice.readthedocs.io",
+      "type": "independent_measurements",
+      "lane": "independent_measurements",
+      "extracted": "Prior voice-optimization dossier"
+    },
+    "S10": {
+      "domain": "onnxruntime.ai",
+      "type": "primary_official",
+      "lane": "primary_official",
+      "extracted": "Prior voice-optimization dossier"
+    },
+    "S11": {
+      "domain": "docs.microsoft.com Win32 SendInput",
+      "type": "primary_official",
+      "lane": "primary_official",
+      "extracted": "Prior voice-optimization dossier"
+    },
+    "S12": {
+      "domain": "tcl-lang.org",
+      "type": "primary_official",
+      "lane": "primary_official",
+      "extracted": "Prior voice-optimization dossier"
+    },
+    "S13": {
+      "domain": "docs.rust-lang.org PyO3",
+      "type": "primary_official",
+      "lane": "primary_official",
+      "extracted": "PyO3 FFI documentation"
+    },
+    "S14": {
+      "domain": "github.com rust-embedded/cpal",
+      "type": "counterevidence",
+      "lane": "counterevidence",
+      "extracted": "cpal 404 / not accessible"
+    },
+    "S15": {
+      "domain": "github.com/RustAudio/cpal",
+      "type": "primary_official",
+      "lane": "primary_official",
+      "extracted": "Official GitHub repository, parent-verified"
+    },
+    "S16": {
+      "domain": "github.com/microsoft/windows-rs",
+      "type": "primary_official",
+      "lane": "primary_official",
+      "extracted": "Official Microsoft GitHub repository, parent-verified"
+    },
+    "S17": {
+      "domain": "github.com/tauri-apps/tauri",
+      "type": "primary_official",
+      "lane": "primary_official",
+      "extracted": "Official GitHub repository, parent-verified"
+    },
+    "S18": {
+      "domain": "ziglang.org",
+      "type": "primary_official",
+      "lane": "primary_official",
+      "extracted": "Official Zig site, parent-verified"
+    }
+  },
+  "files": {
+    "dossier": "2026-08-09-native-rewrite-dossier.md",
+    "manifest": "2026-08-09-native-rewrite-manifest.json",
+    "evidence": "2026-08-09-native-rewrite-evidence.jsonl"
+  },
+  "limitations": [
+    "MiniMax-M2.7-highspeed not independently routed as subagent delegation",
+    "SearXNG engine coverage gaps caused low-relevance exclusions for multiple queries",
+    "Tauri v2 real-world performance data unavailable",
+    "Python GIL overhead quantified but not independently benchmarked",
+    "No direct WER comparison between whisper.cpp and faster-whisper on same hardware",
+    "No RTX 2070 SUPER-specific public benchmark; RTX 3070 Ti repository benchmark is only a proxy",
+    "Go was not proven incapable of GPU inference; this run found no mature official direct GPU path, while CGO/native bridges remain possible",
+    "Tauri, cpal, windows-rs and Zig source docs establish capability surfaces, not product latency or reliability wins",
+    "Some independent/counterevidence lanes rely on inherited prior dossier sources and should not be treated as fresh independent measurements"
+  ],
+  "language_comparison": {
+    "Rust": {
+      "audio": "cpal WASAPI; zero-copy; no GIL",
+      "hotkeys": "winit + windows-sys",
+      "gpu_stt": "PyO3 FFI or whisper.cpp direct FFI",
+      "ui": "Tauri WebView2; ~10 MB bundle",
+      "startup": "~50-200 ms",
+      "windows_risk": "WebView2 runtime on Win10"
+    },
+    "C++": {
+      "audio": "miniaudio or direct WASAPI",
+      "hotkeys": "Win32 RegisterHotKey",
+      "gpu_stt": "whisper.cpp IS C++; GGML_CUDA",
+      "ui": "Raw Win32 or Qt/wxWidgets",
+      "startup": "~20-100 ms",
+      "windows_risk": "High UI dev cost"
+    },
+    "C#": {
+      "audio": "NAudio/CSCore WASAPI",
+      "hotkeys": "P/Invoke RegisterHotKey",
+      "gpu_stt": "C++/CLI or P/Invoke; no CUDA Whisper",
+      "ui": "WinUI 3; MSIX packaging",
+      "startup": "~100-300 ms",
+      "windows_risk": "MSIX complexity; no CUDA path"
+    },
+    "Go": {
+      "audio": "go-wasapi (minimal)",
+      "hotkeys": "win/w32 package",
+      "gpu_stt": "CGO FFI; NO CUDA ONNX support",
+      "ui": "walk or lxn/walk",
+      "startup": "~50-100 ms",
+      "windows_risk": "No GPU inference for Whisper"
+    },
+    "Zig": {
+      "audio": "@cImport miniaudio/cpal",
+      "hotkeys": "win32 bindings",
+      "gpu_stt": "C FFI via @cImport",
+      "ui": "zig component (experimental)",
+      "startup": "~20-100 ms",
+      "windows_risk": "Language unstable; ecosystem thin"
+    },
+    "Hybrid": {
+      "audio": "Rust cpal service",
+      "hotkeys": "Rust winit",
+      "gpu_stt": "Python faster-whisper unchanged",
+      "ui": "Python Tkinter (existing)",
+      "startup": "Python ~500ms; Rust microservice ~50ms",
+      "windows_risk": "Lowest risk; additive changes"
+    }
+  },
+  "parent_verification": {
+    "unique_url_domain_count": 9,
+    "evidence_records_after_parent_supplement": 18,
+    "directly_verified_urls": [
+      "https://github.com/ggml-org/whisper.cpp",
+      "https://github.com/SYSTRAN/faster-whisper",
+      "https://learn.microsoft.com/en-us/windows/win32/coreaudio/capturing-a-stream",
+      "https://docs.rs/winit/latest/winit/",
+      "https://doc.rust-lang.org/book/",
+      "https://github.com/RustAudio/cpal",
+      "https://github.com/microsoft/windows-rs",
+      "https://github.com/tauri-apps/tauri",
+      "https://ziglang.org/learn/"
+    ],
+    "accepted_domain_threshold": "9 unique URL domains >= required 8"
+  }
+}

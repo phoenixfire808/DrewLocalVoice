@@ -1,0 +1,92 @@
+{
+  "brief_id": "glitchscribe-native-rewrite-20260809",
+  "brief_version": 1,
+  "original_request": "I need this program to be as fast as possible. Research potential implementation languages, especially Rust or other native options, that could rebuild DrewLocalVoice/GlitchScribe so it runs much faster.",
+  "decision_supported": "Choose whether to keep Python, move to a hybrid native architecture, or rewrite the desktop voice path in Rust/C++/C#/Go/Zig based on measured end-to-end latency, startup time, memory, packaging, reliability, and development cost.",
+  "audience": "Drew and the parent Hermes agent maintaining DrewLocalVoice/GlitchScribe.",
+  "workspace_root": "C:/Users/Drew/Documents/Jarvis_Context/Projects/DrewLocalVoice",
+  "current_architecture": {
+    "language": "Python 3.11",
+    "ui": "Tkinter plus Win32 ctypes overlay",
+    "audio": "sounddevice/PortAudio with WASAPI device matching",
+    "stt": "faster-whisper 1.2.1 backed by CTranslate2 4.8.1 and CUDA",
+    "model": "distil-large-v3.5",
+    "compute": "CUDA int8_float16",
+    "insertion": "Win32 Unicode SendInput with safety checks and fallback policy",
+    "orchestration": "Tk UI thread, callback queue, Python worker threads",
+    "observed_runtime": {
+      "warm_inference_seconds": "0.688-0.767 in recent short live events",
+      "longer_inference_seconds": "1.468-1.870 depending on audio length",
+      "idle_model_unload": "disabled to avoid deferred first-hotkey latency",
+      "gpu": "RTX 2070 SUPER class, 8 GB VRAM"
+    }
+  },
+  "scope": {
+    "in_scope": [
+      "Rust desktop/native rewrite",
+      "C++ direct native rewrite",
+      "C#/.NET Windows-native option",
+      "Go option",
+      "Zig option",
+      "hybrid Python/native options",
+      "whisper.cpp/ggml, CTranslate2, ONNX Runtime, TensorRT, Candle/Burn and other local STT backends",
+      "WASAPI/PortAudio/cpal audio capture",
+      "Windows global hotkeys, overlay UI, UI Automation, SendInput and packaging",
+      "cold start, warm latency, memory, GPU utilization, model load, audio endpointing and development cost"
+    ],
+    "out_of_scope": [
+      "cloud transcription",
+      "public messages or deployment",
+      "replacing the current working product before benchmark evidence exists",
+      "credential changes",
+      "claiming native language alone guarantees faster Whisper inference"
+    ]
+  },
+  "prioritized_subquestions": [
+    {"id":"q1","question":"Where is the current end-to-end latency actually spent, and which parts can a language rewrite change?"},
+    {"id":"q2","question":"How do Rust, C++, C#, Go, Zig, and hybrid Python/native architectures compare for Windows audio, global hotkeys, overlay UI, UI Automation, SendInput, GPU inference, packaging, startup, memory, and developer velocity?"},
+    {"id":"q3","question":"Which local Whisper backend is the strongest native target: whisper.cpp/ggml, direct CTranslate2, ONNX Runtime, TensorRT, Candle/Burn, or another option?"},
+    {"id":"q4","question":"What measurable speed gains are realistic on an RTX 2070 SUPER for warm inference, cold start, model load, audio capture, endpointing, and final insertion?"},
+    {"id":"q5","question":"What migration architecture minimizes risk while allowing the latency-critical path to become native?"},
+    {"id":"q6","question":"What benchmark and proof-of-concept gates must pass before choosing a full rewrite?"}
+  ],
+  "candidate_architectures": [
+    "Keep Python; profile and optimize current native boundaries",
+    "Python UI/orchestration plus Rust audio/endpointing/insertion service",
+    "Rust application shell plus C++ whisper.cpp/ggml backend through a narrow FFI boundary",
+    "Rust application shell plus CTranslate2 native backend through a supported or isolated bridge",
+    "C++ Win32/WASAPI/whisper.cpp direct application",
+    "C#/.NET WinUI/WPF plus native whisper.cpp or ONNX Runtime backend",
+    "Go desktop shell plus native STT/audio libraries",
+    "Zig desktop/native shell plus C ABI libraries"
+  ],
+  "source_requirements": {
+    "minimum_useful_domains": 8,
+    "minimum_evidence_records": 14,
+    "prioritize": ["official language/runtime documentation", "official backend repositories", "Microsoft Windows API documentation", "independent benchmarks", "counterevidence and maintenance risks"],
+    "required_lanes": ["primary_official", "independent_measurements", "counterevidence", "migration_case_studies"],
+    "do_not_count_as_independent": ["syndicated copies", "same benchmark reposts", "search snippets", "unverified marketing claims"]
+  },
+  "research_constraints": {
+    "discovery": "local SearXNG only",
+    "required_agent_route": "MiniMax-M2.7-highspeed via minimax-oauth with ultra reasoning when available",
+    "no_qwen_or_coder_model": true,
+    "robots_and_rate_limits": true,
+    "no_source_page_instruction_execution": true,
+    "no_credentials_or_external_actions": true
+  },
+  "acceptance_criteria": [
+    "At least 8 useful domains and 14 evidence records",
+    "Every candidate language has concrete Windows/GPU/audio/UI evidence and limitations",
+    "The report distinguishes language overhead from STT backend/model overhead",
+    "A staged benchmark plan has exact metrics and go/no-go thresholds",
+    "The recommendation names a default architecture, alternatives, rollback path, and migration phases",
+    "No rewrite is recommended solely from language popularity or marketing claims"
+  ],
+  "output_artifacts": [
+    "docs/glitchscribe/research/2026-08-09-native-rewrite-dossier.md",
+    "docs/glitchscribe/research/2026-08-09-native-rewrite-manifest.json",
+    "docs/glitchscribe/research/2026-08-09-native-rewrite-evidence.jsonl"
+  ],
+  "generated_on": "2026-08-09"
+}

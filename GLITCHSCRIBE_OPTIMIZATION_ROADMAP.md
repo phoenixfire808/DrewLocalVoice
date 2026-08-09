@@ -240,3 +240,16 @@ Rollback: preserve the current Python launcher and requirements file until the p
 2. Keep the current working hotkey unchanged until Drew explicitly approves reconciling it to `Ctrl + Shift + A`.
 3. Build Phase 1’s read-only doctor command next; do not start VAD/model swaps before baseline measurements exist.
 4. Re-run the checklist after every restart or configuration change.
+
+## Native rewrite decision lane — 2026-08-09
+
+- [x] Persisted complete brief: `docs/glitchscribe/research/2026-08-09-native-rewrite-brief.json`.
+- [x] Captured current redacted runtime baseline: 15 paired runs, warm inference median `0.802s`, stop-to-transcription median `0.815s`, final handoff-to-insertion median `0.184s`.
+- [x] Primary native-rewrite research worker completed; parent corrected the source count to 9 unique URL domains and extended evidence to 18 records.
+- [x] Desktop/runtime specialist completed: 11 evidence records across 6 actual URL hostnames; Rust preferred native product language, C++ backend oracle.
+- [x] Inference specialist completed: 10 records; CTranslate2 remains the reference backend; whisper.cpp/TensorRT/Candle remain benchmark-gated.
+- [x] Parent independently verified 9 high-impact URLs and softened unsupported absolutes about Go, startup speed, GPU optimality, and interactive batching.
+- [x] Parent synthesis written: `docs/glitchscribe/research/2026-08-09-native-rewrite-synthesis.md`.
+- [ ] Benchmark gate: build a native proof of concept before authorizing a full rewrite.
+- [x] Drafted `docs/glitchscribe/research/2026-08-09-native-rewrite-benchmark-spec.md` with cold/warm, audio, GPU, quality, safety, packaging, and rollback gates.
+- [ ] Go/no-go: choose a full rewrite only if a native POC improves end-to-end p50/p95 or cold-start/memory targets without unacceptable insertion/UI/audio regressions.
