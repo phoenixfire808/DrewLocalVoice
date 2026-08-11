@@ -2502,6 +2502,8 @@ def replace_hotkey(
 
 
 class LocalVoiceApp:
+    ENGINE_WARMUP_DEADLINE_SECONDS = 45.0
+
     def __init__(
         self,
         root: tk.Tk,
@@ -2575,6 +2577,12 @@ class LocalVoiceApp:
         self.ui_callbacks: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self.ui_callback_poll_job = None
         self.engine_warmup_thread: Optional[threading.Thread] = None
+        self._engine_warmup_generation = 0
+        self._engine_warmup_lock = threading.RLock()
+        self._engine_warmup_attempt: Optional[dict[str, Any]] = None
+        self.engine_warmup_watchdog_job = None
+        self._engine_warmup_retry_blocked = False
+        self._engine_warmup_quarantined = False
         self._pending_model_rollback: Optional[tuple[str, RuntimeProfile]] = None
         self._model_idle_unloaded = False
         self._last_dictation_activity = time.monotonic()
@@ -5198,7 +5206,7 @@ class LocalVoiceApp:
         self._set_status(f"Warming {candidate.label}…", "working")
         if self.config.show_overlay:
             self.overlay.update_partial("", state="WARMING")
-        self._start_engine_warmup()
+        self._start_engine_warmup(reset=True)
 
     def _change_hotkey(self, event=None) -> None:
         requested = self.hotkey_var.get()
@@ -5228,11 +5236,270 @@ class LocalVoiceApp:
                 "ready",
             )
 
-    def _start_engine_warmup(self) -> None:
+    def _warmup_deadline_seconds(self) -> float:
+        try:
+            return max(
+                1.0,
+                float(
+                    getattr(
+                        self,
+                        "engine_warmup_deadline_seconds",
+                        self.ENGINE_WARMUP_DEADLINE_SECONDS,
+                    )
+                ),
+            )
+        except (TypeError, ValueError):
+            return self.ENGINE_WARMUP_DEADLINE_SECONDS
+
+    def _get_engine_warmup_lock(self) -> threading.RLock:
+        lock = getattr(self, "_engine_warmup_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._engine_warmup_lock = lock
+        return lock
+
+    def _engine_warmup_start_skipped(self, reason: str) -> None:
+        with self._get_engine_warmup_lock():
+            attempt = getattr(self, "_engine_warmup_attempt", None) or {}
+            attempt_id = int(attempt.get("attempt_id", 0) or 0)
+        append_runtime_event(
+            "engine_warmup_start_skipped",
+            pid=os.getpid(),
+            attempt_id=attempt_id,
+            reason=str(reason),
+        )
+
+    def _engine_warmup_attempt_matches(self, attempt_id: int) -> bool:
+        with self._get_engine_warmup_lock():
+            attempt = getattr(self, "_engine_warmup_attempt", None)
+            return bool(
+                isinstance(attempt, dict)
+                and int(attempt.get("attempt_id", 0) or 0) == int(attempt_id)
+            )
+
+    def _set_engine_warmup_stage(self, attempt_id: int, stage: str) -> bool:
+        with self._get_engine_warmup_lock():
+            attempt = getattr(self, "_engine_warmup_attempt", None)
+            if not (
+                isinstance(attempt, dict)
+                and int(attempt.get("attempt_id", 0) or 0) == int(attempt_id)
+                and attempt.get("outcome") is None
+            ):
+                return False
+            attempt["stage"] = str(stage)
+            attempt["last_stage"] = str(stage)
+            return True
+
+    def _engine_warmup_late_result(self, attempt_id: int, result: str) -> None:
+        with self._get_engine_warmup_lock():
+            attempt = getattr(self, "_engine_warmup_attempt", None) or {}
+            current_attempt_id = int(attempt.get("attempt_id", 0) or 0)
+        append_runtime_event(
+            "engine_warmup_late_result_ignored",
+            pid=os.getpid(),
+            attempt_id=int(attempt_id),
+            current_attempt_id=current_attempt_id,
+            result=str(result),
+        )
+
+    def _cancel_engine_warmup_watchdog(self) -> None:
+        with self._get_engine_warmup_lock():
+            job = getattr(self, "engine_warmup_watchdog_job", None)
+            self.engine_warmup_watchdog_job = None
+            attempt = getattr(self, "_engine_warmup_attempt", None)
+            if isinstance(attempt, dict):
+                attempt["watchdog_job"] = None
+        if job is None:
+            return
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        try:
+            root.after_cancel(job)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _cancel_pending_hotkey_start(self, reason: str) -> None:
+        with self._get_engine_warmup_lock():
+            pending = getattr(self, "pending_hotkey_start", None)
+            job = getattr(self, "pending_hotkey_start_job", None)
+            if pending is None and job is None:
+                return
+            self.pending_hotkey_start = None
+            self.pending_hotkey_start_job = None
+            self.pending_hotkey_start_deadline = 0.0
+        if job is not None:
+            root = getattr(self, "root", None)
+            if root is not None:
+                try:
+                    root.after_cancel(job)
+                except (tk.TclError, RuntimeError):
+                    pass
+        append_runtime_event(
+            "recording_deferred_start_cancelled",
+            pid=os.getpid(),
+            reason=str(reason),
+        )
+
+    def _terminalize_engine_warmup(
+        self,
+        attempt_id: int,
+        outcome: str,
+        *,
+        reason: str,
+        error_type: str = "",
+    ) -> bool:
+        late = False
+        terminal_fields: dict[str, Any] = {}
+        with self._get_engine_warmup_lock():
+            attempt = getattr(self, "_engine_warmup_attempt", None)
+            if not (
+                isinstance(attempt, dict)
+                and int(attempt.get("attempt_id", 0) or 0) == int(attempt_id)
+            ):
+                late = True
+            elif attempt.get("outcome") is not None:
+                return False
+            else:
+                now = time.monotonic()
+                last_stage = str(
+                    attempt.get("last_stage")
+                    or attempt.get("stage")
+                    or "unknown"
+                )
+                attempt["last_stage"] = last_stage
+                attempt["outcome"] = str(outcome)
+                attempt["stage"] = "terminal"
+                attempt["terminal_reason"] = str(reason)
+                attempt["duration_seconds"] = round(
+                    max(0.0, now - float(attempt["started_monotonic"])),
+                    3,
+                )
+                if outcome != "ready":
+                    self._engine_warmup_retry_blocked = True
+                    # A timeout or shutdown cancellation may leave native code
+                    # running past the UI lifecycle.  Treat that worker as
+                    # quarantined so neither retry nor backend unload can race it.
+                    self._engine_warmup_quarantined = outcome in {"timed_out", "cancelled"}
+                terminal_fields = {
+                    "pid": os.getpid(),
+                    "attempt_id": int(attempt_id),
+                    "outcome": str(outcome),
+                    "stage": "terminal",
+                    "last_stage": last_stage,
+                    "duration_seconds": attempt["duration_seconds"],
+                    "reason": str(reason),
+                    "error_type": str(error_type or ""),
+                }
+        if late:
+            self._engine_warmup_late_result(attempt_id, outcome)
+            return False
+        self._cancel_engine_warmup_watchdog()
+        if outcome != "ready":
+            self.engine_ready.clear()
+            self._cancel_pending_hotkey_start(str(reason))
+        append_runtime_event("engine_warmup_terminal", **terminal_fields)
+        return True
+
+    def _engine_warmup_watchdog(self, attempt_id: int) -> bool:
+        with self._get_engine_warmup_lock():
+            attempt = getattr(self, "_engine_warmup_attempt", None)
+            if not (
+                isinstance(attempt, dict)
+                and int(attempt.get("attempt_id", 0) or 0) == int(attempt_id)
+            ):
+                return False
+            if attempt.get("outcome") is not None:
+                return False
+        if not self._terminalize_engine_warmup(
+            attempt_id,
+            "timed_out",
+            reason="deadline_exceeded",
+        ):
+            return False
+        if hasattr(self, "record_button"):
+            self.record_button.configure(text="MODEL BLOCKED", state="disabled")
+        self._set_status(
+            "Speech engine warm-up timed out — restart GlitchScribe to retry",
+            "error",
+        )
+        if getattr(getattr(self, "config", None), "show_overlay", False):
+            self.overlay.update_partial("", state="MODEL BLOCKED")
+        return True
+
+    def _handoff_engine_warmup_result(
+        self,
+        attempt_id: int,
+        callback: Callable[[], None],
+    ) -> bool:
+        try:
+            accepted = bool(self._post_to_ui(callback))
+        except BaseException as exc:
+            accepted = False
+            error_type = type(exc).__name__
+        else:
+            error_type = ""
+        if not accepted:
+            self._terminalize_engine_warmup(
+                attempt_id,
+                "failed",
+                reason="ui_handoff_failed",
+                error_type=error_type or "UIHandoffRejected",
+            )
+        return accepted
+
+    def _start_engine_warmup(self, *, reset: bool = False) -> bool:
+        skip_reason = ""
+        with self._get_engine_warmup_lock():
+            attempt = getattr(self, "_engine_warmup_attempt", None)
+            current_thread = getattr(self, "engine_warmup_thread", None)
+            if isinstance(attempt, dict) and attempt.get("outcome") is None:
+                skip_reason = "attempt_in_progress"
+            elif (
+                isinstance(attempt, dict)
+                and attempt.get("outcome") is not None
+                and not reset
+            ):
+                skip_reason = "explicit_reset_required"
+            elif current_thread is not None and current_thread.is_alive():
+                skip_reason = "worker_still_alive"
+            elif getattr(self, "_engine_warmup_quarantined", False):
+                # A timed-out native load is a process-level quarantine.  Do not
+                # let a model change or ordinary retry re-enter the same
+                # potentially stuck native loader; a fresh process is required.
+                skip_reason = "worker_quarantined"
+            elif getattr(self, "_engine_warmup_retry_blocked", False) and not reset:
+                skip_reason = "retry_blocked"
+            else:
+                if reset:
+                    self._engine_warmup_retry_blocked = False
+                self._engine_warmup_generation = int(
+                    getattr(self, "_engine_warmup_generation", 0)
+                ) + 1
+                attempt_id = self._engine_warmup_generation
+                self._engine_warmup_attempt = {
+                    "attempt_id": attempt_id,
+                    "started_monotonic": time.monotonic(),
+                    "stage": "accepted",
+                    "last_stage": "accepted",
+                    "outcome": None,
+                    "terminal_reason": "",
+                    "watchdog_job": None,
+                }
+                thread = threading.Thread(
+                    target=lambda: self._warm_engine_worker(attempt_id),
+                    daemon=True,
+                    name="instant-engine-warmup",
+                )
+        if skip_reason:
+            self._engine_warmup_start_skipped(skip_reason)
+            return False
+
         self.engine_ready.clear()
         append_runtime_event(
             "engine_warmup_started",
             pid=os.getpid(),
+            attempt_id=attempt_id,
             model=self.runtime_profile.model_name,
             backend=self.runtime_profile.backend,
             device=self.runtime_profile.device,
@@ -5240,12 +5507,49 @@ class LocalVoiceApp:
             compute_type=self.runtime_profile.compute_type,
             cuda_runtime_dirs=list(_CUDA_DLL_DIRS),
         )
-        self.engine_warmup_thread = threading.Thread(
-            target=self._warm_engine_worker,
-            daemon=False,
-            name="instant-engine-warmup",
-        )
-        self.engine_warmup_thread.start()
+        with self._get_engine_warmup_lock():
+            self.engine_warmup_thread = thread
+        try:
+            watchdog_job = self.root.after(
+                int(round(self._warmup_deadline_seconds() * 1000)),
+                lambda: self._engine_warmup_watchdog(attempt_id),
+            )
+            if watchdog_job is None:
+                raise RuntimeError("watchdog scheduler returned no job")
+        except BaseException as exc:
+            self._terminalize_engine_warmup(
+                attempt_id,
+                "failed",
+                reason="watchdog_schedule_failed",
+                error_type=type(exc).__name__,
+            )
+            self._set_status(
+                "Speech engine warm-up watchdog unavailable — restart GlitchScribe",
+                "error",
+            )
+            return False
+        with self._get_engine_warmup_lock():
+            attempt = getattr(self, "_engine_warmup_attempt", None)
+            if not (
+                isinstance(attempt, dict)
+                and int(attempt.get("attempt_id", 0) or 0) == int(attempt_id)
+                and attempt.get("outcome") is None
+            ):
+                self._cancel_engine_warmup_watchdog()
+                return False
+            self.engine_warmup_watchdog_job = watchdog_job
+            attempt["watchdog_job"] = watchdog_job
+        try:
+            thread.start()
+        except BaseException as exc:
+            self._terminalize_engine_warmup(
+                attempt_id,
+                "failed",
+                reason="worker_start_failed",
+                error_type=type(exc).__name__,
+            )
+            return False
+        return True
 
     def _post_to_ui(self, callback: Callable[[], None]) -> bool:
         callback_name = str(
@@ -5359,42 +5663,95 @@ class LocalVoiceApp:
                 self._drain_ui_callbacks,
             )
 
-    def _warm_engine_worker(self) -> None:
+    def _warm_engine_worker(self, attempt_id: Optional[int] = None) -> None:
+        if attempt_id is None:
+            attempt = getattr(self, "_engine_warmup_attempt", None) or {}
+            attempt_id = int(attempt.get("attempt_id", 0) or 0)
+        if not self._set_engine_warmup_stage(attempt_id, "worker_started"):
+            self._engine_warmup_late_result(attempt_id, "worker_started")
+            return
         append_runtime_event(
             "engine_warmup_worker_started",
             pid=os.getpid(),
+            attempt_id=int(attempt_id),
         )
         if not self.runtime_profile.runnable:
             message = (
                 "Selected model is blocked: "
                 f"{self.runtime_profile.fallback_reason or self.runtime_profile.label}"
             )
-            self._post_to_ui(
-                lambda current=message: self._engine_warmup_failed_ui(current)
+            self._handoff_engine_warmup_result(
+                attempt_id,
+                lambda current=message: self._engine_warmup_failed_ui(
+                    current,
+                    attempt_id=attempt_id,
+                    error_type="ModelBlocked",
+                ),
             )
             return
+        if not self._set_engine_warmup_stage(attempt_id, "backend_call"):
+            self._engine_warmup_late_result(attempt_id, "backend_call")
+            return
+        append_runtime_event(
+            "engine_warmup_backend_call_started",
+            pid=os.getpid(),
+            attempt_id=int(attempt_id),
+            stage="backend_call",
+        )
         try:
             metrics = self.backend.preload_and_warm(self.runtime_profile)
-        except Exception as exc:
-            message = f"Engine warm-up failed without fallback: {exc}"
+        except BaseException as exc:
+            error_type = type(exc).__name__
             append_runtime_event(
                 "engine_warmup_failed",
                 pid=os.getpid(),
+                attempt_id=int(attempt_id),
                 model=self.runtime_profile.model_name,
                 backend=self.runtime_profile.backend,
                 device=self.runtime_profile.device,
-                error_type=type(exc).__name__,
-                error_message=_safe_error_message(exc),
+                error_type=error_type,
             )
-            self._post_to_ui(
-                lambda current=message: self._engine_warmup_failed_ui(current)
+            self._handoff_engine_warmup_result(
+                attempt_id,
+                lambda current=error_type: self._engine_warmup_failed_ui(
+                    f"Engine warm-up failed without fallback ({current})",
+                    attempt_id=attempt_id,
+                    error_type=current,
+                ),
             )
             return
-        self.engine_ready.set()
-        self._post_to_ui(lambda: self._engine_ready_ui(metrics, ""))
-        self._post_to_ui(self._ensure_ambient_preroll)
+        if not self._set_engine_warmup_stage(attempt_id, "ui_handoff"):
+            self._engine_warmup_late_result(attempt_id, "success")
+            return
 
-    def _engine_warmup_failed_ui(self, message: str) -> None:
+        def publish_ready() -> None:
+            if self._engine_ready_ui(
+                metrics,
+                "",
+                attempt_id=attempt_id,
+            ):
+                self._post_to_ui(self._ensure_ambient_preroll)
+
+        self._handoff_engine_warmup_result(attempt_id, publish_ready)
+
+    def _engine_warmup_failed_ui(
+        self,
+        message: str,
+        *,
+        attempt_id: Optional[int] = None,
+        error_type: str = "",
+    ) -> bool:
+        if attempt_id is not None:
+            if not self._engine_warmup_attempt_matches(attempt_id):
+                self._engine_warmup_late_result(attempt_id, "failure")
+                return False
+            if not self._terminalize_engine_warmup(
+                attempt_id,
+                "failed",
+                reason="backend_failure",
+                error_type=error_type,
+            ):
+                return False
         self.engine_ready.clear()
         self._pending_model_rollback = None
         if hasattr(self, "record_button"):
@@ -5411,8 +5768,32 @@ class LocalVoiceApp:
         if self.config.show_overlay:
             self.overlay.update_partial("", state="MODEL BLOCKED")
         self._refresh_resource_panel(force=True)
+        return True
 
-    def _engine_ready_ui(self, metrics: dict, fallback_reason: str) -> None:
+    def _engine_ready_ui(
+        self,
+        metrics: dict,
+        fallback_reason: str,
+        *,
+        attempt_id: Optional[int] = None,
+    ) -> bool:
+        if attempt_id is not None:
+            if not self._engine_warmup_attempt_matches(attempt_id):
+                self._engine_warmup_late_result(attempt_id, "success")
+                return False
+            attempt = self._engine_warmup_attempt
+            if attempt.get("outcome") is not None:
+                self._engine_warmup_late_result(attempt_id, "success")
+                return False
+            if not self._terminalize_engine_warmup(
+                attempt_id,
+                "ready",
+                reason="backend_ready",
+            ):
+                return False
+        engine_ready = getattr(self, "engine_ready", None)
+        if engine_ready is not None:
+            engine_ready.set()
         self._pending_model_rollback = None
         self.model_var.set(self.runtime_profile.model_name)
         if hasattr(self, "record_button"):
@@ -5429,18 +5810,20 @@ class LocalVoiceApp:
         used_fallback = bool(
             fallback_reason or self.runtime_profile.fallback_reason
         )
-        append_runtime_event(
-            "engine_ready",
-            pid=os.getpid(),
-            model=self.runtime_profile.model_name,
-            backend=self.runtime_profile.backend,
-            device=self.runtime_profile.device,
-            device_index=self.runtime_profile.device_index,
-            free_vram_mb=self.runtime_profile.free_vram_mb,
-            required_vram_mb=self.runtime_profile.required_vram_mb,
-            vram_reserve_mb=self.runtime_profile.vram_reserve_mb,
-            used_fallback=used_fallback,
-        )
+        ready_event = {
+            "pid": os.getpid(),
+            "model": self.runtime_profile.model_name,
+            "backend": self.runtime_profile.backend,
+            "device": self.runtime_profile.device,
+            "device_index": self.runtime_profile.device_index,
+            "free_vram_mb": self.runtime_profile.free_vram_mb,
+            "required_vram_mb": self.runtime_profile.required_vram_mb,
+            "vram_reserve_mb": self.runtime_profile.vram_reserve_mb,
+            "used_fallback": used_fallback,
+        }
+        if attempt_id is not None:
+            ready_event["attempt_id"] = int(attempt_id)
+        append_runtime_event("engine_ready", **ready_event)
         if getattr(self, "startup_input_error", ""):
             self._set_status(
                 f"Engine ready; shortcut unavailable: {self.startup_input_error}",
@@ -5466,9 +5849,10 @@ class LocalVoiceApp:
             self.overlay.show_idle(self.config.hotkey)
         self._model_idle_unloaded = False
         self._touch_dictation_activity()
-        if self.pending_hotkey_start is not None:
+        if getattr(self, "pending_hotkey_start", None) is not None:
             self._schedule_pending_hotkey_start()
         self._refresh_resource_panel(force=True)
+        return True
 
     def _idle_unload_minutes(self) -> float:
         advanced = getattr(self.config, "advanced_settings", None)
@@ -5563,6 +5947,12 @@ class LocalVoiceApp:
 
     def _ensure_engine_for_dictation(self) -> bool:
         """Reload STT after idle unload; returns False if still warming."""
+        if getattr(self, "_engine_warmup_retry_blocked", False):
+            self._set_status(
+                "Speech engine warm-up timed out — restart GlitchScribe to retry",
+                "error",
+            )
+            return False
         if self.engine_ready.is_set() and getattr(self.backend, "is_loaded", lambda: True)():
             self._model_idle_unloaded = False
             return True
@@ -5610,7 +6000,12 @@ class LocalVoiceApp:
             pid=os.getpid(),
             model=self.runtime_profile.model_name,
         )
-        self._start_engine_warmup()
+        previous_attempt = getattr(self, "_engine_warmup_attempt", None)
+        reset_after_ready = bool(
+            isinstance(previous_attempt, dict)
+            and previous_attempt.get("outcome") == "ready"
+        )
+        self._start_engine_warmup(reset=reset_after_ready)
         return False
 
     def _bump_reload_counter(self) -> int:
@@ -7485,6 +7880,17 @@ class LocalVoiceApp:
         *,
         reason: str = "engine_reloading",
     ) -> None:
+        if getattr(self, "_engine_warmup_retry_blocked", False):
+            self._set_status(
+                "Speech engine warm-up timed out — restart GlitchScribe to retry",
+                "error",
+            )
+            append_runtime_event(
+                "recording_deferred_start_blocked",
+                pid=os.getpid(),
+                reason="engine_warmup_timeout",
+            )
+            return
         self.pending_hotkey_start = (bool(from_hotkey), int(target_window or 0))
         self.pending_hotkey_start_deadline = time.monotonic() + 90.0
         self._set_status(
@@ -8870,6 +9276,21 @@ class LocalVoiceApp:
         if self.closing.is_set():
             return
         self.closing.set()
+        attempt = getattr(self, "_engine_warmup_attempt", None)
+        if isinstance(attempt, dict) and attempt.get("outcome") is None:
+            # Claim shutdown ownership before terminalization so a worker that
+            # finishes concurrently cannot make close() take the normal join
+            # path and race backend teardown.
+            with self._get_engine_warmup_lock():
+                self._engine_warmup_quarantined = True
+            self._terminalize_engine_warmup(
+                int(attempt.get("attempt_id", 0) or 0),
+                "cancelled",
+                reason="shutdown",
+            )
+        else:
+            self._cancel_engine_warmup_watchdog()
+            self._cancel_pending_hotkey_start("shutdown")
         ui_callback_poll_job = getattr(self, "ui_callback_poll_job", None)
         if ui_callback_poll_job is not None:
             try:
@@ -8908,9 +9329,10 @@ class LocalVoiceApp:
                 self.streaming.cancel(timeout=10.0)
             if self.recording and self.recorder:
                 self.recorder.stop()
+            engine_thread = getattr(self, "engine_warmup_thread", None)
             for thread in (
                 getattr(self, "finalizer_thread", None),
-                getattr(self, "engine_warmup_thread", None),
+                engine_thread,
                 getattr(self, "ai_worker_thread", None),
             ):
                 if (
@@ -8918,9 +9340,37 @@ class LocalVoiceApp:
                     and thread.is_alive()
                     and thread is not threading.current_thread()
                 ):
-                    thread.join()
+                    if thread is engine_thread:
+                        thread.join(timeout=1.0)
+                        if thread.is_alive():
+                            append_runtime_event(
+                                "engine_warmup_thread_quarantined",
+                                pid=os.getpid(),
+                                attempt_id=int(
+                                    (getattr(self, "_engine_warmup_attempt", None) or {}).get(
+                                        "attempt_id", 0
+                                    )
+                                    or 0
+                                ),
+                                reason="native_worker_still_alive",
+                            )
+                    else:
+                        thread.join()
         finally:
-            self._unload_backend(getattr(self, "backend", None))
+            if engine_thread is None or not engine_thread.is_alive():
+                self._unload_backend(getattr(self, "backend", None))
+            else:
+                append_runtime_event(
+                    "engine_warmup_backend_unload_skipped",
+                    pid=os.getpid(),
+                    reason="native_worker_still_alive",
+                    attempt_id=int(
+                        (getattr(self, "_engine_warmup_attempt", None) or {}).get(
+                            "attempt_id", 0
+                        )
+                        or 0
+                    ),
+                )
             self._stop_ambient_preroll()
             hold_shortcut = getattr(self, "hold_shortcut", None)
             if hold_shortcut is not None:
