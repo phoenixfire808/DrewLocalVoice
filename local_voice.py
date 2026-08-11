@@ -8942,11 +8942,11 @@ class LocalVoiceApp:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    from drew_local_voice.doctor import parse_cli_args, parse_cli_overrides, run_doctor
+    from drew_local_voice.doctor import doctor_cli_main, parse_cli_args, parse_cli_overrides
 
     want_doctor, want_selftest, consumed = parse_cli_args(argv)
     if consumed:
-        return int(run_doctor(selftest=want_selftest))
+        return int(doctor_cli_main(argv))
 
     cli_overrides = parse_cli_overrides(argv)
 

@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import os
@@ -7,17 +8,23 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from drew_local_voice.doctor import (
     DOCTOR_SCHEMA_VERSION,
     CheckResult,
     DoctorReport,
     build_doctor_report,
+    choose_default_input_device,
+    doctor_cli_main,
+    enumerate_input_devices,
     idle_unload_due,
     model_appears_loadable,
     normalize_idle_unload_minutes,
     parse_cli_args,
     parse_hotkey_label,
+    probe_gpu_inventory,
+    read_runtime_events,
     reduce_runtime_events,
     run_doctor,
     sanitize_runtime_event,
@@ -879,6 +886,511 @@ class DoctorPureTests(unittest.TestCase):
         self.assertIn("GlitchScribe", out)
         self.assertIn("microphone", out.casefold())
         self.assertIn(code, (0, 1))
+
+
+class DoctorPhase1BTests(unittest.TestCase):
+    def test_runtime_reader_marker_is_idempotent_and_fail_closed(self):
+        secret = "RUNTIME_MARKER_TRANSCRIPT_SECRET_SENTINEL"
+        cases = (
+            ({"timestamp": "malformed", "ts": 995.0}, False),
+            ({"timestamp": 995.0, "ts": "malformed"}, False),
+            ({"timestamp": 10**400, "ts": 995.0}, False),
+            ({"timestamp": 995.0, "ts": float("inf")}, False),
+            ({"timestamp": 995.0, "ts": 996.0}, False),
+            ({"timestamp": 995.0, "ts": "1970-01-01T00:16:35Z"}, True),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "runtime-events.jsonl"
+            path.write_text(
+                "".join(
+                    json.dumps(
+                        {
+                            "event": "engine_ready",
+                            **aliases,
+                            "transcript": secret,
+                        }
+                    )
+                    + "\n"
+                    for aliases, _expected_valid in cases
+                ),
+                encoding="utf-8",
+            )
+            events = read_runtime_events(path, max_lines=20, max_line_bytes=4096)
+
+        self.assertEqual(len(events), len(cases))
+        self.assertNotIn(secret, json.dumps(events, sort_keys=True))
+        for event, (_aliases, expected_valid) in zip(events, cases):
+            twice = sanitize_runtime_event(event)
+            self.assertEqual(twice.get("_timestamp_invalid"), event.get("_timestamp_invalid"))
+            check, _outcome = reduce_runtime_events(
+                [event],
+                now=1000.0,
+                freshness_seconds=30.0,
+            )
+            self.assertEqual(check.ok, expected_valid)
+            if expected_valid:
+                self.assertNotIn("_timestamp_invalid", event)
+            else:
+                self.assertIs(event.get("_timestamp_invalid"), True)
+                self.assertFalse(check.ok)
+                self.assertTrue(check.critical)
+
+        for untrusted_marker in (1, "true", False, {"value": True}):
+            sanitized = sanitize_runtime_event(
+                {
+                    "event": "engine_ready",
+                    "timestamp": 995.0,
+                    "_timestamp_invalid": untrusted_marker,
+                }
+            )
+            self.assertNotIn("_timestamp_invalid", sanitized)
+
+    def test_module_entrypoint_routes_only_command_position_bare_aliases(self):
+        import drew_local_voice.__main__ as entrypoint
+
+        app_calls = []
+        fake_app = SimpleNamespace(main=lambda argv: app_calls.append(list(argv)) or 23)
+        ordinary_cases = (["--model", "doctor"], ["--theme", "selftest"])
+        with patch.dict(sys.modules, {"local_voice": fake_app}):
+            for argv in ordinary_cases:
+                with self.subTest(argv=argv):
+                    self.assertFalse(entrypoint._doctor_requested(argv))
+                    self.assertEqual(entrypoint.main(argv), 23)
+        self.assertEqual(app_calls, [list(case) for case in ordinary_cases])
+        self.assertEqual(parse_cli_args(["--model", "doctor"]), (False, False, False))
+        self.assertEqual(parse_cli_args(["--theme", "selftest"]), (False, False, False))
+        self.assertEqual(parse_cli_args(["--model", "tiny", "--doctor"]), (True, False, True))
+        self.assertTrue(entrypoint._doctor_requested(["doctor"]))
+        self.assertTrue(entrypoint._doctor_requested(["selftest"]))
+        self.assertTrue(entrypoint._doctor_requested(["--model", "tiny", "--doctor"]))
+        self.assertTrue(entrypoint._doctor_requested(["--selftest"]))
+
+    def test_doctor_cli_aliases_formats_help_and_argument_errors(self):
+        cases = (
+            (["doctor"], False, "text"),
+            (["doctor", "--selftest", "--format", "json"], True, "json"),
+            (["selftest"], True, "text"),
+            (["--doctor", "--format", "json"], False, "json"),
+            (["--selftest"], True, "text"),
+        )
+        for argv, expected_selftest, expected_format in cases:
+            calls = []
+            with self.subTest(argv=argv):
+                code = doctor_cli_main(
+                    argv,
+                    runner=lambda **kwargs: calls.append(kwargs) or 7,
+                )
+                self.assertEqual(code, 7)
+                self.assertEqual(
+                    calls,
+                    [{"selftest": expected_selftest, "output_format": expected_format}],
+                )
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(doctor_cli_main(["doctor", "--help"]), 0)
+        self.assertIn("--format", stdout.getvalue())
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(doctor_cli_main(["doctor", "--format", "yaml"]), 2)
+        self.assertIn("invalid choice", stderr.getvalue())
+
+    def test_runtime_reader_preserves_exact_tail_boundary_and_drops_partial_line(self):
+        max_lines = 2
+        max_line_bytes = 128
+        read_limit = max_lines * (max_line_bytes + 1)
+        event_line = (
+            json.dumps({"event": "engine_ready", "timestamp": 995.0}).encode("utf-8")
+            + b"\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            boundary = root / "boundary.jsonl"
+            boundary_tail = event_line + (b"\n" * (read_limit - len(event_line)))
+            boundary.write_bytes(b"prefix\n" + boundary_tail)
+            self.assertEqual(
+                read_runtime_events(
+                    boundary,
+                    max_lines=max_lines,
+                    max_line_bytes=max_line_bytes,
+                ),
+                [{"event": "engine_ready", "timestamp": 995.0}],
+            )
+
+            partial = root / "partial.jsonl"
+            partial_head = b"partial-without-newline"
+            partial_tail = b"fragment\n" + event_line
+            partial_tail += b"\n" * (read_limit - len(partial_tail))
+            partial.write_bytes(partial_head + partial_tail)
+            self.assertEqual(
+                read_runtime_events(
+                    partial,
+                    max_lines=max_lines,
+                    max_line_bytes=max_line_bytes,
+                ),
+                [{"event": "engine_ready", "timestamp": 995.0}],
+            )
+
+    def test_runtime_reader_skips_deeply_nested_json_and_keeps_valid_event(self):
+        nested = ("[" * 1100) + "0" + ("]" * 1100)
+        valid = json.dumps({"event": "engine_ready", "timestamp": 995.0})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nested.jsonl"
+            path.write_text(nested + "\n" + valid + "\n", encoding="utf-8")
+            events = read_runtime_events(path, max_lines=10, max_line_bytes=4096)
+        self.assertEqual(events, [{"event": "engine_ready", "timestamp": 995.0}])
+
+    def test_input_inventory_normalization_and_default_resolution(self):
+        raw_devices = [
+            {
+                "name": "Speaker",
+                "hostapi": 0,
+                "max_input_channels": 0,
+                "default_samplerate": 48000.0,
+            },
+            {
+                "name": "Primary Mic",
+                "hostapi": 0,
+                "max_input_channels": 2,
+                "default_samplerate": 48000.0,
+            },
+            {
+                "name": "Fallback Mic",
+                "hostapi": 1,
+                "max_input_channels": 1,
+                "default_samplerate": 44100.0,
+            },
+        ]
+        devices = enumerate_input_devices(
+            query_devices=lambda: raw_devices,
+            query_hostapis=lambda: [{"name": "Windows WASAPI"}, {"name": "MME"}],
+        )
+        self.assertEqual(
+            devices,
+            [
+                {
+                    "index": 1,
+                    "name": "Primary Mic",
+                    "host_api": "Windows WASAPI",
+                    "api": "Windows WASAPI",
+                    "max_input_channels": 2,
+                    "channels": 2,
+                    "default_sample_rate": 48000.0,
+                    "sample_rate": 48000.0,
+                    "rate": 48000,
+                    "label": "[1] Primary Mic — Windows WASAPI",
+                },
+                {
+                    "index": 2,
+                    "name": "Fallback Mic",
+                    "host_api": "MME",
+                    "api": "MME",
+                    "max_input_channels": 1,
+                    "channels": 1,
+                    "default_sample_rate": 44100.0,
+                    "sample_rate": 44100.0,
+                    "rate": 44100,
+                    "label": "[2] Fallback Mic — MME",
+                },
+            ],
+        )
+        self.assertEqual(choose_default_input_device(devices, (1, 9)), 1)
+        self.assertEqual(choose_default_input_device(devices, (-1, 9)), 1)
+        self.assertIsNone(choose_default_input_device([], 1))
+        self.assertEqual(choose_default_input_device(devices, True), 1)
+
+    def test_gpu_inventory_uses_exact_read_only_command_and_fails_closed(self):
+        calls = []
+
+        def runner(command, **kwargs):
+            calls.append((command, kwargs))
+            return SimpleNamespace(returncode=0, stdout="0, RTX 2070 SUPER, 6144\n")
+
+        devices = probe_gpu_inventory(runner=runner)
+        self.assertEqual(len(devices), 1)
+        self.assertEqual(
+            (devices[0].index, devices[0].name, devices[0].free_vram_mb),
+            (0, "RTX 2070 SUPER", 6144),
+        )
+        self.assertEqual(
+            calls[0][0],
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+        )
+        self.assertNotIn("shell", calls[0][1])
+        self.assertEqual(
+            probe_gpu_inventory(
+                runner=lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout="secret")
+            ),
+            (),
+        )
+        self.assertEqual(
+            probe_gpu_inventory(
+                runner=lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="malformed")
+            ),
+            (),
+        )
+
+        def raising_runner(*args, **kwargs):
+            raise OSError("sensitive path")
+
+        self.assertEqual(probe_gpu_inventory(runner=raising_runner), ())
+
+    def test_runtime_jsonl_reader_and_report_are_bounded_and_private(self):
+        secret = "TRANSCRIPT_PROMPT_CLIPBOARD_API_SECRET_SENTINEL"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            events_path = root / "runtime-events.jsonl"
+            lines = ["not-json", "[]"]
+            lines.extend(json.dumps({"event": "pipeline_completed", "timestamp": 900.0}) for _ in range(220))
+            lines.extend(
+                [
+                    json.dumps(
+                        {
+                            "event": "engine_ready",
+                            "timestamp": 1000.0,
+                            "transcript": secret,
+                            "prompt": secret,
+                            "clipboard": secret,
+                            "api_key": secret,
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "pipeline_failed",
+                            "timestamp": 1005.0,
+                            "status": "failed",
+                            "failure_category": "insertion",
+                            "error_class": "InsertionError",
+                            "text": secret,
+                        }
+                    ),
+                ]
+            )
+            events_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            events = read_runtime_events(events_path, max_lines=200, max_line_bytes=4096)
+            self.assertLessEqual(len(events), 200)
+            self.assertNotIn(secret, json.dumps(events, sort_keys=True))
+
+            report = build_doctor_report(
+                config_path=root / "missing-config.json",
+                config_data=None,
+                devices=[{"index": 0, "name": "Mic", "api": "WASAPI"}],
+                default_device_index=0,
+                model_name="tiny.en",
+                hotkey="Ctrl + Alt + Space",
+                cuda_devices=(),
+                runtime_events_path=events_path,
+                runtime_now=1010.0,
+                faster_whisper_importable=True,
+                selftest=False,
+            )
+        names = {check.name for check in report.checks}
+        self.assertIn("runtime.engine_ready", names)
+        self.assertIn("runtime.pipeline", names)
+        self.assertNotIn(secret, report.format_text())
+        self.assertNotIn(secret, report.format_json())
+
+    def test_broken_faster_whisper_import_becomes_bounded_failed_check(self):
+        secret = "BROKEN_OPTIONAL_IMPORT_SECRET_SENTINEL"
+        original_import = __import__
+
+        def guarded_import(name, *args, **kwargs):
+            if name == "faster_whisper":
+                raise OSError(secret)
+            return original_import(name, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stream = io.StringIO()
+            with patch("builtins.__import__", side_effect=guarded_import):
+                code = run_doctor(
+                    output_format="json",
+                    stream=stream,
+                    config_path=root / "config.json",
+                    runtime_events_path=root / "events.jsonl",
+                    list_devices=lambda: [
+                        {
+                            "index": 0,
+                            "name": "Mic",
+                            "api": "WASAPI",
+                            "channels": 1,
+                        }
+                    ],
+                    choose_default=lambda devices: 0,
+                    probe_gpu=lambda: (),
+                )
+        payload = json.loads(stream.getvalue())
+        checks = {check["name"]: check for check in payload["checks"]}
+        self.assertEqual(code, 1)
+        self.assertFalse(checks["model.faster_whisper"]["ok"])
+        self.assertNotIn(secret, stream.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            text_stream = io.StringIO()
+            with patch("builtins.__import__", side_effect=guarded_import):
+                text_code = run_doctor(
+                    output_format="text",
+                    stream=text_stream,
+                    config_path=root / "config.json",
+                    runtime_events_path=root / "events.jsonl",
+                    list_devices=lambda: [
+                        {"index": 0, "name": "Mic", "api": "WASAPI", "channels": 1}
+                    ],
+                    choose_default=lambda devices: 0,
+                    probe_gpu=lambda: (),
+                )
+        self.assertEqual(text_code, 1)
+        self.assertNotIn(secret, text_stream.getvalue())
+
+    def test_existing_unusable_runtime_logs_fail_critical_engine_check(self):
+        secret = "UNUSABLE_RUNTIME_SECRET_SENTINEL"
+        nested = ("[" * 1100) + "0" + ("]" * 1100)
+        cases = {
+            "malformed": secret,
+            "nonobject": json.dumps([secret]),
+            "oversized": secret + ("X" * 9000),
+            "recursive": nested,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, content in cases.items():
+                with self.subTest(name=name):
+                    events_path = root / f"{name}.jsonl"
+                    events_path.write_text(content + "\n", encoding="utf-8")
+                    report = build_doctor_report(
+                        config_path=root / "missing-config.json",
+                        config_data=None,
+                        devices=[{"index": 0, "name": "Mic", "api": "WASAPI"}],
+                        default_device_index=0,
+                        model_name="tiny.en",
+                        hotkey="Ctrl + Alt + Space",
+                        cuda_devices=(),
+                        runtime_events_path=events_path,
+                        runtime_now=1000.0,
+                        faster_whisper_importable=True,
+                        selftest=False,
+                    )
+                    engine = next(
+                        check
+                        for check in report.checks
+                        if check.name == "runtime.engine_ready"
+                    )
+                    self.assertFalse(engine.ok)
+                    self.assertTrue(engine.critical)
+                    self.assertEqual(engine.detail, "unusable runtime event log")
+                    self.assertEqual(report.exit_code(), 1)
+                    self.assertNotIn(secret, report.format_text())
+                    self.assertNotIn(secret, report.format_json())
+
+                    run_stream = io.StringIO()
+                    run_code = run_doctor(
+                        output_format="json",
+                        stream=run_stream,
+                        config_path=root / "missing-config.json",
+                        runtime_events_path=events_path,
+                        runtime_now=1000.0,
+                        list_devices=lambda: [
+                            {"index": 0, "name": "Mic", "api": "WASAPI", "channels": 1}
+                        ],
+                        choose_default=lambda devices: 0,
+                        probe_gpu=lambda: (),
+                        faster_whisper_importable=True,
+                    )
+                    run_payload = json.loads(run_stream.getvalue())
+                    run_engine = next(
+                        check
+                        for check in run_payload["checks"]
+                        if check["name"] == "runtime.engine_ready"
+                    )
+                    self.assertEqual(run_code, 1)
+                    self.assertFalse(run_engine["ok"])
+                    self.assertTrue(run_engine["critical"])
+                    self.assertNotIn(secret, run_stream.getvalue())
+
+    def test_run_doctor_text_and_json_are_consistent_and_injected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            common = {
+                "config_path": root / "config.json",
+                "runtime_events_path": root / "runtime-events.jsonl",
+                "list_devices": lambda: [
+                    {"index": 0, "name": "Mic", "api": "WASAPI", "channels": 1}
+                ],
+                "choose_default": lambda devices: 0,
+                "probe_gpu": lambda: (),
+                "faster_whisper_importable": True,
+            }
+            text_stream = io.StringIO()
+            text_code = run_doctor(stream=text_stream, output_format="text", **common)
+            json_stream = io.StringIO()
+            json_code = run_doctor(stream=json_stream, output_format="json", **common)
+
+        self.assertIn("GlitchScribe doctor", text_stream.getvalue())
+        payload = json.loads(json_stream.getvalue())
+        self.assertEqual(json_stream.getvalue().count("\n"), 1)
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertNotIn("GlitchScribe doctor", json_stream.getvalue())
+        self.assertEqual(text_code, json_code)
+        self.assertEqual(json_code, payload["exit_code"])
+
+    def test_module_doctor_help_and_invalid_args_do_not_import_runtime_modules(self):
+        root = Path(__file__).resolve().parents[1]
+        forbidden = {
+            "local_voice",
+            "tkinter",
+            "sounddevice",
+            "faster_whisper",
+            "pyperclip",
+            "requests",
+            "httpx",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_root = Path(tmp)
+            (temp_root / "local_voice.py").write_text(
+                "raise RuntimeError('POISON_LOCAL_VOICE_IMPORTED')\n",
+                encoding="utf-8",
+            )
+            (temp_root / "sitecustomize.py").write_text(
+                "import atexit, json, os, sys\n"
+                "from pathlib import Path\n"
+                "def _snapshot():\n"
+                "    Path(os.environ['DOCTOR_MODULE_SNAPSHOT']).write_text(json.dumps(sorted(sys.modules)), encoding='utf-8')\n"
+                "atexit.register(_snapshot)\n",
+                encoding="utf-8",
+            )
+            for index, (args, expected_code) in enumerate(
+                ((["doctor", "--help"], 0), (["doctor", "--format", "yaml"], 2))
+            ):
+                snapshot = temp_root / f"modules-{index}.json"
+                env = dict(os.environ)
+                env["PYTHONPATH"] = os.pathsep.join((str(temp_root), str(root)))
+                env["DOCTOR_MODULE_SNAPSHOT"] = str(snapshot)
+                result = subprocess.run(
+                    [sys.executable, "-m", "drew_local_voice", *args],
+                    cwd=temp_root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, expected_code, result.stderr)
+                self.assertNotIn("POISON_LOCAL_VOICE_IMPORTED", result.stderr)
+                loaded = set(json.loads(snapshot.read_text(encoding="utf-8")))
+                self.assertFalse(
+                    any(
+                        name == item or name.startswith(item + ".")
+                        for name in loaded
+                        for item in forbidden
+                    ),
+                    sorted(loaded & forbidden),
+                )
 
 
 if __name__ == "__main__":

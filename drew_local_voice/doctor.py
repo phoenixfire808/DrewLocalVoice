@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
 import re
+import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -250,7 +253,7 @@ def sanitize_runtime_event(event: Any) -> dict[str, Any]:
         rel_tol=0.0,
         abs_tol=1e-6,
     )
-    if aliases_conflict or (timestamp_invalid and timestamp_values):
+    if aliases_conflict or (timestamp_invalid and timestamp_values) or event.get("_timestamp_invalid") is True:
         sanitized["_timestamp_invalid"] = True
 
     status = _allowlisted_token(event.get("status"), _SAFE_EVENT_STATUSES)
@@ -599,6 +602,196 @@ def tail_text_file(path: Path, *, max_lines: int = 20, max_bytes: int = 32_768) 
     return "\n".join(lines[-max_lines:])
 
 
+@dataclass(frozen=True)
+class DoctorGPUDevice:
+    index: int
+    name: str
+    free_vram_mb: int
+
+
+def enumerate_input_devices(
+    *,
+    sounddevice_module: Any = None,
+    query_devices: Optional[Callable[[], Sequence[Any]]] = None,
+    query_hostapis: Optional[Callable[[], Sequence[Any]]] = None,
+) -> list[dict[str, Any]]:
+    """Normalize read-only sounddevice inventory without opening a stream."""
+    try:
+        module = sounddevice_module
+        if query_devices is None:
+            if module is None:
+                import sounddevice as module  # local import; enumeration only
+            query_devices = getattr(module, "query_devices")
+        if query_hostapis is None and module is not None:
+            query_hostapis = getattr(module, "query_hostapis", None)
+        raw_devices = list(query_devices())
+        host_apis = list(query_hostapis()) if query_hostapis is not None else []
+    except Exception:
+        return []
+    normalized: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_devices):
+        try:
+            channels = int(raw.get("max_input_channels", 0))
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            continue
+        if channels < 1:
+            continue
+        try:
+            name = str(raw.get("name") or "Input device")[:_MAX_METADATA_TEXT]
+            host_index = int(raw.get("hostapi", -1))
+            host = host_apis[host_index] if 0 <= host_index < len(host_apis) else {}
+            api = str(host.get("name") or "unknown")[:_MAX_METADATA_TEXT]
+            sample_rate = float(raw.get("default_samplerate", 0.0))
+        except (AttributeError, TypeError, ValueError, OverflowError, IndexError):
+            continue
+        if not math.isfinite(sample_rate) or sample_rate < 0:
+            sample_rate = 0.0
+        normalized.append(
+            {
+                "index": index,
+                "name": name,
+                "host_api": api,
+                "api": api,
+                "max_input_channels": channels,
+                "channels": channels,
+                "default_sample_rate": sample_rate,
+                "sample_rate": sample_rate,
+                "rate": int(sample_rate),
+                "label": f"[{index}] {name} — {api}",
+            }
+        )
+    return normalized
+
+
+def choose_default_input_device(
+    devices: Sequence[dict[str, Any]],
+    explicit_default: Any = None,
+) -> Optional[int]:
+    """Choose a usable input deterministically, preferring a valid explicit index."""
+    usable: list[dict[str, Any]] = []
+    for device in devices:
+        try:
+            index = int(device.get("index"))
+            channels = int(
+                device.get("channels", device.get("max_input_channels", 1))
+            )
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            continue
+        if channels > 0:
+            usable.append({**device, "index": index})
+    if not usable:
+        return None
+    candidate = explicit_default
+    if isinstance(candidate, (tuple, list)):
+        candidate = candidate[0] if candidate else None
+    if isinstance(candidate, int) and not isinstance(candidate, bool):
+        match = next((item for item in usable if item["index"] == candidate), None)
+        if match is not None:
+            return int(match["index"])
+    preferred = next(
+        (
+            item
+            for item in usable
+            if "wasapi" in str(item.get("api") or item.get("host_api") or "").casefold()
+        ),
+        None,
+    )
+    return int((preferred or usable[0])["index"])
+
+
+def parse_gpu_inventory(output: Any) -> tuple[DoctorGPUDevice, ...]:
+    if not isinstance(output, str) or not output.strip():
+        return ()
+    devices: list[DoctorGPUDevice] = []
+    for raw_line in output.splitlines():
+        if not raw_line.strip():
+            continue
+        parts = [part.strip() for part in raw_line.split(",")]
+        if len(parts) != 3 or not parts[1]:
+            return ()
+        try:
+            index = int(parts[0])
+            free_vram_mb = int(parts[2])
+        except (TypeError, ValueError, OverflowError):
+            return ()
+        if index < 0 or free_vram_mb < 0:
+            return ()
+        devices.append(
+            DoctorGPUDevice(index, parts[1][:_MAX_METADATA_TEXT], free_vram_mb)
+        )
+    return tuple(devices)
+
+
+def probe_gpu_inventory(
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+) -> tuple[DoctorGPUDevice, ...]:
+    command = [
+        "nvidia-smi",
+        "--query-gpu=index,name,memory.free",
+        "--format=csv,noheader,nounits",
+    ]
+    try:
+        result = runner(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if int(getattr(result, "returncode", 1)) != 0:
+            return ()
+        return parse_gpu_inventory(getattr(result, "stdout", ""))
+    except Exception:
+        return ()
+
+
+def read_runtime_events(
+    path: Path,
+    *,
+    max_lines: int = 200,
+    max_line_bytes: int = 8_192,
+) -> list[dict[str, Any]]:
+    """Read a bounded JSONL tail and return only sanitized event dictionaries."""
+    line_limit = min(max(int(max_lines), 1), 1_000)
+    byte_limit = min(max(int(max_line_bytes), 128), 65_536)
+    read_limit = line_limit * (byte_limit + 1)
+    try:
+        with Path(path).open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            offset = max(0, size - read_limit)
+            if offset:
+                handle.seek(offset - 1)
+                boundary_and_data = handle.read(read_limit + 1)
+                preceding = boundary_and_data[:1]
+                data = boundary_and_data[1:]
+            else:
+                handle.seek(0)
+                preceding = b"\n"
+                data = handle.read(read_limit)
+    except OSError:
+        return []
+    if offset and preceding != b"\n":
+        newline = data.find(b"\n")
+        data = data[newline + 1 :] if newline >= 0 else b""
+    parsed: list[dict[str, Any]] = []
+    nonblank = [line for line in data.splitlines() if line.strip()][-line_limit:]
+    for line in nonblank:
+        if len(line) > byte_limit:
+            continue
+        try:
+            value = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+            continue
+        if not isinstance(value, dict):
+            continue
+        sanitized = sanitize_runtime_event(value)
+        if sanitized:
+            parsed.append(sanitized)
+    return parsed
+
+
 def collect_mic_checks(
     devices: Sequence[dict[str, Any]],
     *,
@@ -703,6 +896,7 @@ def build_doctor_report(
     hotkey: str,
     cuda_devices: Sequence[Any] = (),
     runtime_events_path: Optional[Path] = None,
+    runtime_now: Any = None,
     faster_whisper_importable: bool = True,
     selftest: bool = False,
 ) -> DoctorReport:
@@ -802,6 +996,7 @@ def build_doctor_report(
         has_events = events_path.is_file() and events_path.stat().st_size > 0
     except OSError:
         has_events = False
+    runtime_events = read_runtime_events(events_path)
     report.add(
         CheckResult(
             "runtime_events.tail",
@@ -810,6 +1005,72 @@ def build_doctor_report(
             critical=False,
         )
     )
+    if runtime_events:
+        try:
+            engine_check, pipeline_outcome = reduce_runtime_events(
+                runtime_events,
+                now=time.time() if runtime_now is None else runtime_now,
+                freshness_seconds=30.0,
+            )
+        except (TypeError, ValueError, OverflowError):
+            engine_check = CheckResult(
+                "runtime.engine_ready",
+                False,
+                "runtime timestamp validation failed",
+                critical=True,
+            )
+            pipeline_outcome = None
+        report.add(engine_check)
+        if pipeline_outcome is not None:
+            success = bool(pipeline_outcome.get("success"))
+            status = pipeline_outcome.get("status")
+            category = pipeline_outcome.get("failure_category")
+            error_class = pipeline_outcome.get("error_class")
+            if status not in _SAFE_EVENT_STATUSES:
+                status = "unknown"
+            if category not in _SAFE_FAILURE_CATEGORIES:
+                category = "unknown"
+            if error_class not in _SAFE_ERROR_CLASSES and error_class not in {"none"}:
+                error_class = "unknown"
+            report.add(
+                CheckResult(
+                    "runtime.pipeline",
+                    success,
+                    (
+                        f"{'success' if success else 'failed'} "
+                        f"status={status} failure_category={category} error_class={error_class}"
+                    ),
+                    critical=not success,
+                )
+            )
+        else:
+            report.add(
+                CheckResult(
+                    "runtime.pipeline",
+                    False,
+                    "no terminal pipeline event",
+                    critical=False,
+                )
+            )
+    else:
+        if has_events:
+            report.add(
+                CheckResult(
+                    "runtime.engine_ready",
+                    False,
+                    "unusable runtime event log",
+                    critical=True,
+                )
+            )
+        else:
+            report.add(
+                CheckResult(
+                    "runtime.events",
+                    False,
+                    "no usable runtime events",
+                    critical=False,
+                )
+            )
 
     if selftest:
         report.add(
@@ -836,54 +1097,63 @@ def load_config_dict(path: Path) -> Optional[dict[str, Any]]:
 def run_doctor(
     *,
     selftest: bool = False,
+    output_format: str = "text",
     stream: Optional[TextIO] = None,
+    config_path: Optional[Path] = None,
+    runtime_events_path: Optional[Path] = None,
+    runtime_now: Any = None,
     list_devices: Optional[Callable[[], list[dict[str, Any]]]] = None,
     choose_default: Optional[Callable[[list[dict[str, Any]]], Optional[int]]] = None,
     probe_gpu: Optional[Callable[[], Sequence[Any]]] = None,
+    faster_whisper_importable: Optional[bool] = None,
 ) -> int:
-    """Run diagnostics and print a human-readable report. Returns process exit code."""
+    """Run read-only diagnostics and print a human-readable or JSON report."""
+    if output_format not in {"text", "json"}:
+        raise ValueError("output_format must be text or json")
     out = stream or sys.stdout
-    config_path = resolve_config_path()
-    config_data = load_config_dict(config_path)
+    resolved_config_path = Path(config_path) if config_path is not None else resolve_config_path()
+    config_data = load_config_dict(resolved_config_path)
 
     devices: list[dict[str, Any]] = []
     default_index: Optional[int] = None
+    device_error = False
     try:
         if list_devices is not None:
             devices = list(list_devices())
+            if choose_default is not None:
+                default_index = choose_default(devices)
+            else:
+                default_index = choose_default_input_device(devices)
         else:
-            import sounddevice as sd  # local import keeps unit tests light
+            import sounddevice as sd  # local import; query-only adapter
 
-            from local_voice import choose_default_device, list_input_devices
-
-            devices = list_input_devices()
-            default_index = choose_default_device(devices)
-    except Exception as exc:  # pragma: no cover - hardware dependent
+            devices = enumerate_input_devices(sounddevice_module=sd)
+            explicit_default = getattr(getattr(sd, "default", None), "device", None)
+            if choose_default is not None:
+                default_index = choose_default(devices)
+            else:
+                default_index = choose_default_input_device(devices, explicit_default)
+    except Exception:  # pragma: no cover - hardware dependent
         devices = []
         default_index = None
-        _device_error = str(exc)
-    else:
-        _device_error = ""
-        if choose_default is not None:
-            default_index = choose_default(devices)
+        device_error = True
 
-    cuda_devices: Sequence[Any] = ()
     try:
-        if probe_gpu is not None:
-            cuda_devices = probe_gpu()
-        else:
-            from local_voice import probe_gpu_inventory
-
-            cuda_devices = probe_gpu_inventory()
-    except Exception:
+        cuda_devices = (
+            probe_gpu() if probe_gpu is not None else probe_gpu_inventory()
+        )
+    except Exception:  # pragma: no cover - subprocess dependent
         cuda_devices = ()
 
-    try:
-        import faster_whisper  # noqa: F401
+    if faster_whisper_importable is None:
+        try:
+            import faster_whisper  # noqa: F401  # importability check only
 
-        fw_ok = True
-    except ImportError:
-        fw_ok = False
+            fw_ok = True
+        except Exception:
+            fw_ok = False
+    else:
+        fw_ok = bool(faster_whisper_importable)
 
     model_name = ""
     hotkey = ""
@@ -892,30 +1162,65 @@ def run_doctor(
         hotkey = str(config_data.get("hotkey") or "")
 
     report = build_doctor_report(
-        config_path=config_path,
+        config_path=resolved_config_path,
         config_data=config_data,
         devices=devices,
         default_device_index=default_index,
         model_name=model_name or "tiny.en",
         hotkey=hotkey or "Ctrl + Alt + Space",
         cuda_devices=cuda_devices,
+        runtime_events_path=runtime_events_path,
+        runtime_now=runtime_now,
         faster_whisper_importable=fw_ok,
         selftest=selftest,
     )
-    if _device_error:
+    if device_error:
         report.add(
             CheckResult(
                 "microphone.query",
                 False,
-                _device_error,
+                "read-only input inventory unavailable",
                 critical=True,
             )
         )
 
-    title = "GlitchScribe selftest" if selftest else "GlitchScribe doctor"
-    print(f"{title}\n{'=' * len(title)}", file=out)
-    print(report.format_text(), file=out)
+    if output_format == "json":
+        print(report.format_json(), file=out)
+    else:
+        title = "GlitchScribe selftest" if selftest else "GlitchScribe doctor"
+        print(f"{title}\n{'=' * len(title)}", file=out)
+        print(report.format_text(), file=out)
     return report.exit_code()
+
+
+def doctor_cli_main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    runner: Callable[..., int] = run_doctor,
+) -> int:
+    """Parse the import-safe doctor CLI and dispatch one read-only run."""
+    parser = argparse.ArgumentParser(
+        prog="drew_local_voice doctor",
+        description="Run GlitchScribe read-only diagnostics.",
+    )
+    parser.add_argument("mode", nargs="?", choices=("doctor", "selftest"))
+    parser.add_argument("--doctor", action="store_true", help="run doctor checks")
+    parser.add_argument("--selftest", action="store_true", help="run non-destructive selftest checks")
+    parser.add_argument("--format", choices=("text", "json"), default="text")
+    args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        parsed = parser.parse_args(args)
+    except SystemExit as exc:
+        return int(exc.code)
+    if parsed.mode is None and not parsed.doctor and not parsed.selftest:
+        parser.print_usage(sys.stderr)
+        print(
+            "drew_local_voice doctor: error: one of doctor, selftest, --doctor, or --selftest is required",
+            file=sys.stderr,
+        )
+        return 2
+    selftest = bool(parsed.selftest or parsed.mode == "selftest")
+    return int(runner(selftest=selftest, output_format=parsed.format))
 
 
 def parse_cli_args(argv: Optional[Sequence[str]] = None) -> tuple[bool, bool, bool]:
@@ -928,15 +1233,10 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> tuple[bool, bool, bo
       local_voice.py --selftest
     """
     args = list(sys.argv[1:] if argv is None else argv)
-    want_doctor = False
-    want_selftest = False
-    for arg in args:
-        lowered = arg.strip().casefold()
-        if lowered in {"doctor", "--doctor"}:
-            want_doctor = True
-        elif lowered in {"selftest", "--selftest"}:
-            want_selftest = True
-            want_doctor = True
+    lowered = [arg.strip().casefold() for arg in args]
+    first = lowered[0] if lowered else ""
+    want_selftest = first == "selftest" or "--selftest" in lowered
+    want_doctor = first == "doctor" or "--doctor" in lowered or want_selftest
     return want_doctor, want_selftest, want_doctor or want_selftest
 
 
