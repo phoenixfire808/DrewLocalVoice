@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence, TextIO
 
 
+DOCTOR_SCHEMA_VERSION = 1
 DEFAULT_IDLE_UNLOAD_MINUTES = 10.0
 
 
@@ -21,6 +25,15 @@ class CheckResult:
     def line(self) -> str:
         mark = "OK" if self.ok else "FAIL"
         return f"[{mark}] {self.name}: {self.detail}"
+
+    def to_dict(self) -> dict[str, Any]:
+        structured_detail = "ok" if self.ok else ("failed" if self.critical else "warning")
+        return {
+            "name": self.name,
+            "ok": bool(self.ok),
+            "critical": bool(self.critical),
+            "detail": structured_detail,
+        }
 
 
 @dataclass
@@ -37,11 +50,446 @@ class DoctorReport:
     def exit_code(self) -> int:
         return 0 if self.ok else 1
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": DOCTOR_SCHEMA_VERSION,
+            "status": "pass" if self.ok else "fail",
+            "exit_code": self.exit_code(),
+            "checks": [check.to_dict() for check in self.checks],
+        }
+
+    def format_json(self) -> str:
+        return json.dumps(
+            self.to_dict(),
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+
     def format_text(self) -> str:
         lines = [c.line() for c in self.checks]
         lines.append("")
         lines.append("RESULT: PASS" if self.ok else "RESULT: FAIL")
         return "\n".join(lines)
+
+
+_SAFE_EVENT_NAMES = {
+    "engine_ready",
+    "pipeline_stage",
+    "pipeline_completed",
+    "pipeline_succeeded",
+    "pipeline_failed",
+    "pipeline_error",
+    "pipeline_cancelled",
+    "pipeline_canceled",
+    "pipeline_blocked",
+}
+_SAFE_EVENT_STATUSES = {
+    "ready",
+    "complete",
+    "completed",
+    "success",
+    "succeeded",
+    "failed",
+    "failure",
+    "error",
+    "cancelled",
+    "canceled",
+    "blocked",
+}
+_SAFE_FAILURE_CATEGORIES = {
+    "none",
+    "unknown",
+    "audio_capture",
+    "engine",
+    "transcription",
+    "insertion",
+    "device",
+    "hotkey",
+    "overlay",
+    "target",
+    "timeout",
+    "config",
+    "gpu",
+    "microphone",
+    "process",
+    "runtime",
+    "blocked",
+    "cancelled",
+}
+_SAFE_ERROR_CLASSES = {
+    "unknown",
+    "portaudioerror",
+    "deviceerror",
+    "runtimeerror",
+    "timeouterror",
+    "valueerror",
+    "oserror",
+    "cudaerror",
+    "ctranslate2error",
+    "transcriptionerror",
+    "insertionerror",
+    "hotkeyerror",
+    "overlayerror",
+    "targeterror",
+    "configerror",
+}
+_SAFE_BOOL_EVENT_FIELDS = (
+    "success",
+    "listener_active",
+    "listener_ok",
+    "hotkey_listener_active",
+    "overlay_visible",
+)
+_SAFE_NUMERIC_EVENT_FIELDS = (
+    "pid",
+    "device_index",
+    "channels",
+    "sample_rate",
+    "free_vram_mb",
+    "target_hwnd",
+    "duration_ms",
+    "latency_ms",
+)
+_SAFE_RECT_FIELDS = (
+    "x",
+    "y",
+    "left",
+    "top",
+    "right",
+    "bottom",
+    "width",
+    "height",
+)
+_SAFE_CONTROL_RECT_NAMES = {
+    "action_wheel",
+    "cancel",
+    "cancel_button",
+    "overlay",
+    "preview",
+    "recording_bubble",
+    "recording_indicator",
+    "stop",
+    "stop_button",
+    "transformation_card",
+}
+_MAX_METADATA_TEXT = 256
+
+
+def _normalized_identifier(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    return re.sub(r"[^a-z0-9]+", "_", value.strip().casefold()).strip("_")[:64]
+
+
+def _allowlisted_identifier(value: Any, allowed: set[str]) -> Optional[str]:
+    normalized = _normalized_identifier(value)
+    return normalized if normalized in allowed else None
+
+
+def _allowlisted_token(value: Any, allowed: set[str]) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().casefold()
+    return normalized if normalized in allowed else None
+
+
+def _safe_error_class(value: Any) -> Optional[str]:
+    return _allowlisted_token(value, _SAFE_ERROR_CLASSES)
+
+
+def _json_number(value: Any) -> Optional[int | float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _sanitize_rect(value: Any) -> dict[str, int | float]:
+    if not isinstance(value, dict):
+        return {}
+    sanitized: dict[str, int | float] = {}
+    for key in _SAFE_RECT_FIELDS:
+        number = _json_number(value.get(key))
+        if number is not None:
+            sanitized[key] = number
+    return sanitized
+
+
+def sanitize_runtime_event(event: Any) -> dict[str, Any]:
+    """Return deterministic, JSON-safe health metadata from one runtime event."""
+    if not isinstance(event, dict):
+        return {}
+
+    sanitized: dict[str, Any] = {}
+    for key in ("event", "event_name", "type"):
+        identifier = _allowlisted_token(event.get(key), _SAFE_EVENT_NAMES)
+        if identifier is not None:
+            sanitized[key] = identifier
+
+    timestamp_values: list[float] = []
+    timestamp_invalid = False
+    for key in ("timestamp", "ts"):
+        if key not in event:
+            continue
+        value = event[key]
+        converted = _timestamp_seconds(value)
+        if converted is None:
+            timestamp_invalid = True
+            continue
+        timestamp_values.append(converted)
+        if isinstance(value, str):
+            sanitized[key] = value.strip()[:_MAX_METADATA_TEXT]
+        else:
+            sanitized[key] = value
+    aliases_conflict = len(timestamp_values) > 1 and not math.isclose(
+        timestamp_values[0],
+        timestamp_values[1],
+        rel_tol=0.0,
+        abs_tol=1e-6,
+    )
+    if aliases_conflict or (timestamp_invalid and timestamp_values):
+        sanitized["_timestamp_invalid"] = True
+
+    status = _allowlisted_token(event.get("status"), _SAFE_EVENT_STATUSES)
+    if status is not None:
+        sanitized["status"] = status
+    failure_category = _allowlisted_identifier(
+        event.get("failure_category"), _SAFE_FAILURE_CATEGORIES
+    )
+    if failure_category is not None:
+        sanitized["failure_category"] = failure_category
+    error_class = _safe_error_class(event.get("error_class"))
+    if error_class is not None:
+        sanitized["error_class"] = error_class
+    for key in _SAFE_BOOL_EVENT_FIELDS:
+        value = event.get(key)
+        if isinstance(value, bool):
+            sanitized[key] = value
+    for key in _SAFE_NUMERIC_EVENT_FIELDS:
+        number = _json_number(event.get(key))
+        if number is not None:
+            sanitized[key] = number
+
+    overlay_rect = _sanitize_rect(event.get("overlay_rect"))
+    if overlay_rect:
+        sanitized["overlay_rect"] = overlay_rect
+
+    controls = event.get("control_rects")
+    if isinstance(controls, dict):
+        sanitized_controls: dict[str, dict[str, int | float]] = {}
+        for raw_name in sorted(controls, key=lambda item: str(item)):
+            if not isinstance(raw_name, str) or raw_name not in _SAFE_CONTROL_RECT_NAMES:
+                continue
+            rect = _sanitize_rect(controls[raw_name])
+            if rect:
+                sanitized_controls[raw_name[:_MAX_METADATA_TEXT]] = rect
+        if sanitized_controls:
+            sanitized["control_rects"] = sanitized_controls
+
+    return sanitized
+
+
+_SUCCESS_PIPELINE_STATES = {
+    "complete",
+    "completed",
+    "success",
+    "succeeded",
+}
+_FAILURE_PIPELINE_STATES = {
+    "failed",
+    "failure",
+    "error",
+    "cancelled",
+    "canceled",
+    "blocked",
+}
+_TERMINAL_PIPELINE_STATES = _SUCCESS_PIPELINE_STATES | _FAILURE_PIPELINE_STATES
+_TERMINAL_PIPELINE_EVENTS = _SAFE_EVENT_NAMES - {"engine_ready", "pipeline_stage"}
+
+
+def _event_name(event: dict[str, Any]) -> str:
+    for key in ("event", "event_name", "type"):
+        value = event.get(key)
+        if isinstance(value, str) and value in _SAFE_EVENT_NAMES:
+            return value
+    return ""
+
+
+def _timestamp_seconds(value: Any) -> Optional[float]:
+    number = _json_number(value)
+    if number is not None:
+        try:
+            converted = float(number)
+        except (ValueError, OverflowError, OSError):
+            return None
+        return converted if 0.0 <= converted <= 253402300799.0 else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        converted = parsed.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+    return converted if 0.0 <= converted <= 253402300799.0 else None
+
+
+def _event_timestamp(event: dict[str, Any]) -> tuple[Any, Optional[float]]:
+    if event.get("_timestamp_invalid") is True:
+        return None, None
+    for key in ("timestamp", "ts"):
+        if key in event:
+            raw = event[key]
+            return raw, _timestamp_seconds(raw)
+    return None, None
+
+
+def _is_terminal_pipeline_event(event_name: str, status: Any) -> bool:
+    normalized_status = _allowlisted_token(status, _TERMINAL_PIPELINE_STATES)
+    if event_name == "pipeline_stage":
+        return normalized_status is not None
+    return event_name in _TERMINAL_PIPELINE_EVENTS
+
+
+def _pipeline_status_from_name(event_name: str) -> str:
+    return {
+        "pipeline_completed": "completed",
+        "pipeline_succeeded": "succeeded",
+        "pipeline_failed": "failed",
+        "pipeline_error": "error",
+        "pipeline_cancelled": "cancelled",
+        "pipeline_canceled": "canceled",
+        "pipeline_blocked": "blocked",
+    }.get(event_name, "unknown")
+
+
+def _pipeline_outcome(event: dict[str, Any], timestamp: Any) -> dict[str, Any]:
+    name = _event_name(event)
+    status = _allowlisted_token(event.get("status"), _SAFE_EVENT_STATUSES)
+    normalized_status = status or _pipeline_status_from_name(name)
+    explicit_success = event.get("success")
+    name_status = _pipeline_status_from_name(name)
+
+    if (
+        explicit_success is False
+        or normalized_status in _FAILURE_PIPELINE_STATES
+        or name_status in _FAILURE_PIPELINE_STATES
+    ):
+        success = False
+    elif explicit_success is True:
+        success = True
+    else:
+        success = normalized_status in _SUCCESS_PIPELINE_STATES
+
+    failure_state = (
+        name_status
+        if name_status in _FAILURE_PIPELINE_STATES
+        else normalized_status
+    )
+    if success:
+        fallback_category = "none"
+    elif failure_state == "blocked":
+        fallback_category = "blocked"
+    elif failure_state in {"cancelled", "canceled"}:
+        fallback_category = "cancelled"
+    else:
+        fallback_category = "unknown"
+
+    failure_category = event.get("failure_category")
+    if failure_category not in _SAFE_FAILURE_CATEGORIES:
+        failure_category = fallback_category
+    error_class = event.get("error_class")
+    if not isinstance(error_class, str):
+        error_class = "none" if success else "unknown"
+
+    return {
+        "event": name,
+        "timestamp": timestamp,
+        "success": success,
+        "status": normalized_status,
+        "failure_category": failure_category,
+        "error_class": error_class,
+    }
+
+
+def reduce_runtime_events(
+    events: Iterable[Any],
+    *,
+    now: Any,
+    freshness_seconds: float,
+) -> tuple[CheckResult, Optional[dict[str, Any]]]:
+    """Reduce runtime events to privacy-safe engine and pipeline health metadata."""
+    now_seconds = _timestamp_seconds(now)
+    if now_seconds is None:
+        raise ValueError("now must be a numeric epoch or ISO-8601 timestamp")
+    threshold = max(0.0, float(freshness_seconds))
+
+    latest_engine: Optional[tuple[float, Any]] = None
+    engine_timestamp_invalid = False
+    latest_pipeline: Optional[tuple[float, dict[str, Any], Any]] = None
+
+    for raw_event in events:
+        event = sanitize_runtime_event(raw_event)
+        if not event:
+            continue
+        name = _event_name(event)
+        raw_timestamp, timestamp_seconds = _event_timestamp(event)
+        if name == "engine_ready":
+            if timestamp_seconds is None:
+                engine_timestamp_invalid = True
+            elif latest_engine is None or timestamp_seconds > latest_engine[0]:
+                latest_engine = (timestamp_seconds, raw_timestamp)
+        if _is_terminal_pipeline_event(name, event.get("status")):
+            if timestamp_seconds is not None and (
+                latest_pipeline is None or timestamp_seconds > latest_pipeline[0]
+            ):
+                latest_pipeline = (timestamp_seconds, event, raw_timestamp)
+
+    if engine_timestamp_invalid:
+        engine_check = CheckResult(
+            "runtime.engine_ready",
+            False,
+            "malformed timestamp on engine_ready event",
+            critical=True,
+        )
+    elif latest_engine is None:
+        engine_check = CheckResult(
+            "runtime.engine_ready", False, "missing engine_ready event", critical=True
+        )
+    else:
+        age = now_seconds - latest_engine[0]
+        if age < 0:
+            engine_check = CheckResult(
+                "runtime.engine_ready",
+                False,
+                f"future timestamp skew_seconds={-age:.3f}",
+                critical=True,
+            )
+        else:
+            fresh = age <= threshold
+            engine_check = CheckResult(
+                "runtime.engine_ready",
+                fresh,
+                (
+                    f"fresh age_seconds={age:.3f} threshold_seconds={threshold:.3f}"
+                    if fresh
+                    else f"stale age_seconds={age:.3f} threshold_seconds={threshold:.3f}"
+                ),
+                critical=True,
+            )
+
+    outcome = None
+    if latest_pipeline is not None:
+        _, event, raw_timestamp = latest_pipeline
+        outcome = _pipeline_outcome(event, raw_timestamp)
+    return engine_check, outcome
 
 
 def normalize_idle_unload_minutes(value: Any, default: float = DEFAULT_IDLE_UNLOAD_MINUTES) -> float:
@@ -350,25 +798,18 @@ def build_doctor_report(
     report.checks.extend(collect_compute_checks(cuda_devices=cuda_devices))
 
     events_path = runtime_events_path or resolve_runtime_events_path()
-    tail = tail_text_file(events_path, max_lines=12)
-    if tail:
-        report.add(
-            CheckResult(
-                "runtime_events.tail",
-                True,
-                f"{events_path}\n{tail}",
-                critical=False,
-            )
+    try:
+        has_events = events_path.is_file() and events_path.stat().st_size > 0
+    except OSError:
+        has_events = False
+    report.add(
+        CheckResult(
+            "runtime_events.tail",
+            True,
+            "event log present; content omitted" if has_events else "no runtime event log entries",
+            critical=False,
         )
-    else:
-        report.add(
-            CheckResult(
-                "runtime_events.tail",
-                True,
-                f"no events at {events_path}",
-                critical=False,
-            )
-        )
+    )
 
     if selftest:
         report.add(
